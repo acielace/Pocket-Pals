@@ -11,9 +11,11 @@ import { colors } from "@/theme";
 const CAMERA_DARK = "#12100D";
 
 export default function RootLayout() {
-  // Pre-warm Pet Spotter's offline model the moment the app process starts,
-  // so the live view is ready as early as possible — long before anyone
-  // opens the capture screen.
+  // Pre-warm Pet Spotter's offline model the moment the app process starts.
+  // This only LOADS the detection model (no camera involved): by the time
+  // the user opens the capture screen, Pet Spotter is already prepared and
+  // detection starts instantly. The camera itself mounts exclusively inside
+  // the capture screen and is released when it closes.
   useEffect(() => {
     warmPetDetector();
   }, []);

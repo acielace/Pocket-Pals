@@ -1,28 +1,19 @@
-import { useCallback, useState } from "react";
-import {
-  ScrollView,
-  StyleSheet,
-  Text,
-  View,
-} from "react-native";
-import { router, useFocusEffect } from "expo-router";
+import { ScrollView, StyleSheet, Text, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
-import PetSpotterLive from "@/components/PetSpotterLive";
 import { PawIcon } from "@/components/Icons";
 import { colors } from "@/theme";
 
+/**
+ * The Collection tab: the user's gathered cats and dogs, nothing else.
+ *
+ * No camera lives here — Pet Spotter only runs inside the capture screen
+ * (the orange + button in the nav bar), and its offline model is warmed up
+ * at app startup by the root layout, so opening the capture screen never
+ * waits on model loading.
+ */
 export default function CollectionScreen() {
   const insets = useSafeAreaInsets();
-  // Live detection runs while the home screen is visible; PetSpotterLive
-  // pauses itself automatically whenever the capture screen covers it.
-  const [spotterPaused, setSpotterPaused] = useState(false);
-  useFocusEffect(
-    useCallback(() => {
-      setSpotterPaused(false);
-      return () => setSpotterPaused(true);
-    }, [])
-  );
 
   return (
     <ScrollView
@@ -45,22 +36,14 @@ export default function CollectionScreen() {
       <View style={styles.chip}>
         <View style={styles.chipDot} />
         <Text style={styles.chipText}>
-          Milestone 1 · Step 3 of 7 — Pet Spotter Live is always on
+          Milestone 1 · Step 3 of 7 — Pet Spotter warms up at launch
         </Text>
       </View>
 
       {/*
-        Pet Spotter Live — the camera and the offline detector start the
-        moment the app opens. No (+) tap needed. Tapping the live view
-        focuses, two fingers (or the slider) zoom, and the small camera
-        button (or the big orange +) opens the capture screen.
+        The collection itself. Cards appear here from the SQLite database —
+        photo, place and time included — all stored on the phone.
       */}
-      <PetSpotterLive
-        variant="panel"
-        suspended={spotterPaused}
-        onCapture={() => router.navigate("/add")}
-      />
-
       <View style={styles.emptyCard}>
         <View style={styles.emptyIcon}>
           <PawIcon size={40} color={colors.accent} />
@@ -71,7 +54,7 @@ export default function CollectionScreen() {
           time included. It all stays on your phone, even offline.
         </Text>
         <Text style={styles.emptyCta}>
-          Spot a pal in the live view? Capture with the orange + button
+          Tap the orange + to open Pet Spotter and capture your first pal
         </Text>
         <Text style={styles.emptyNote}>
           (Saved pals appear here as cards once the gallery arrives in Step 5)

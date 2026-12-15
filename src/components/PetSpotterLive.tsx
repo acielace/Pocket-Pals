@@ -1,22 +1,24 @@
 /**
  * Pet Spotter Live — the live camera that finds cats and dogs.
  *
- * ONE component that both camera surfaces share:
- *  - variant="panel" — a live card on the home screen. It activates the
- *    moment the app opens (no (+) tap needed) and hands the camera over
- *    to the capture screen when you leave.
- *  - variant="full" — the edge-to-edge camera on the add screen.
+ * The ONLY camera surface in the app: the edge-to-edge view inside the
+ * capture screen (src/app/add.tsx). The Collection tab holds no camera at
+ * all — the camera mounts when you navigate here and unmounts when you
+ * leave, so nothing runs in the background.
  *
  * What lives here:
- *  - camera permission handling (auto-request + clear fallback)
+ *  - camera permission handling (auto-request + clear fallback, asked when
+ *    the capture screen opens — never at app startup)
  *  - the offline detection loop: tiny snapshots -> COCO-SSD -> box target
+ *    (the model itself is pre-warmed at app startup by the root layout, so
+ *    it is already loaded before this screen ever opens)
  *  - the homing focus box: parked at the exact center when idle, gliding
  *    onto the pet (with the percentage badge riding INSIDE the box, so
  *    both always share the same coordinates) and back to center when the
  *    pet leaves
- *  - tap-to-focus ring + exposure control slider (-100..+100)
- *  - zoom: pinch with two fingers or the zoom slider (0..1 of the
- *    hardware range, clamped by the camera itself)
+ *  - tap-to-focus ring
+ *  - zoom: pinch with two fingers only (0..1 of the hardware range,
+ *    clamped by the camera itself) with a transient readout chip
  */
 /* eslint-disable react-hooks/immutability -- Reanimated shared values are
    mutated through `.value = ...` by design (the official Reanimated API);
@@ -45,7 +47,6 @@ import Animated, {
 } from "react-native-reanimated";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
-import { CameraIcon } from "@/components/Icons";
 import {
   getSpotterError,
   loadPetDetector,
@@ -58,28 +59,17 @@ const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 type ModelStatus = "loading" | "ready" | "slow" | "unavailable";
 
-type Variant = "full" | "panel";
-
 interface PetSpotterLiveProps {
-  /** "full" = edge-to-edge camera screen; "panel" = card on the home screen. */
-  variant?: Variant;
   /** Pause the detection loop (e.g. while the confirm sheet is open). */
   suspended?: boolean;
-  /** Camera ref the parent can use for the shutter (full variant). */
+  /** Camera ref the parent can use for the shutter. */
   cameraRef?: React.RefObject<CameraView | null>;
-  /** Panel only: small capture affordance in the bottom-right corner. */
-  onCapture?: () => void;
 }
 
 /** Idle focus box: a square parked at the center of the preview. */
 const IDLE_SIZE = 120;
 /** Tap-to-focus ring size (px). */
 const RING = 74;
-/** Exposure slider geometry. */
-const TRACK_H = 150;
-const TRACK_W = 44;
-/** Zoom slider geometry. */
-const ZOOM_W = 150;
 
 const clamp = (v: number, lo: number, hi: number) =>
   Math.min(Math.max(v, lo), Math.max(lo, hi));
@@ -93,16 +83,14 @@ function shortSpotterReason(): string {
 }
 
 export default function PetSpotterLive({
-  variant = "full",
   suspended = false,
   cameraRef,
-  onCapture,
 }: PetSpotterLiveProps) {
   const insets = useSafeAreaInsets();
   const [permission, requestPermission] = useCameraPermissions();
 
-  // Screen focus: when the home panel is covered by the capture screen we
-  // unmount its CameraView so the two never fight over the phone's camera.
+  // Screen focus: when the capture screen is covered (user went home) we
+  // unmount the CameraView so the hardware camera is fully released.
   const [focused, setFocused] = useState(true);
   useFocusEffect(
     useCallback(() => {
@@ -117,7 +105,6 @@ export default function PetSpotterLive({
 
   const [modelStatus, setModelStatus] = useState<ModelStatus>("loading");
   const [labelText, setLabelText] = useState("");
-  const [exposure, setExposure] = useState(0);
   const [zoom, setZoom] = useState(0);
   const [viewSize, setViewSize] = useState({ w: 0, h: 0 });
 
@@ -146,8 +133,9 @@ export default function PetSpotterLive({
     suspendedRef.current = suspended;
   }, [suspended]);
 
-  // Ask for camera permission as soon as the component appears — Pet
-  // Spotter Live must be live before anyone touches the (+) button.
+  // Ask for camera permission as soon as this screen appears. This runs
+  // when the user opens the capture screen — never at app startup, because
+  // this component does not exist anywhere else in the app.
   useEffect(() => {
     if (!permission || permission.granted || autoAskedRef.current) return;
     if (!permission.canAskAgain) return;
@@ -198,50 +186,14 @@ export default function PetSpotterLive({
     opacity: ringOpacity.value,
   }));
 
-  // ---- Exposure slider (appears beside the focus ring) --------------------
-  // Range -100..+100 with 0 in the middle. expo-camera SDK 58 exposes real
-  // exposure compensation on web only (verified in its source), so on
-  // phones this control is fully wired UI-side and never applies a fake
-  // brightness filter — the camera keeps its honest auto exposure.
-  const slideX = useSharedValue(0);
-  const slideY = useSharedValue(0);
-  const sliderOpacity = useSharedValue(0);
-
-  const sliderStyle = useAnimatedStyle(() => ({
-    transform: [{ translateX: slideX.value }, { translateY: slideY.value }],
-    opacity: sliderOpacity.value,
-  }));
-
-  /** Nudge the auto-hide timer forward while the user is dragging. */
-  const keepExposureVisible = () => {
-    sliderOpacity.value = 1;
-    sliderOpacity.value = withDelay(2600, withTiming(0, { duration: 260 }));
-  };
-
-  /** Track height maps to -100 (bottom) .. +100 (top). */
-  const setExposureFromY = (y: number) => {
-    const value = clamp(
-      Math.round(((1 - y / TRACK_H) * 200 - 100) / 5) * 5,
-      -100,
-      100
-    );
-    setExposure(Number.isFinite(value) ? value : 0);
-  };
-
-  /** One drag handler shared by grant + move — plain responders, no
-      PanResponder (whose panHandlers would have to be read at render). */
-  const handleExposureDrag = (event: GestureResponderEvent) => {
-    setExposureFromY(event.nativeEvent.locationY);
-    keepExposureVisible();
-  };
-
   // ---- Zoom ---------------------------------------------------------------
   // expo-camera maps the zoom prop (0..1) onto the hardware zoom range and
   // clamps it there, so the hardware minimum/maximum is always respected.
   // Verified against the SDK 58 source: CameraView ships NO native pinch
   // gesture at all (neither iOS nor Android), so the two-finger gesture
   // below — implemented in the responder layer — is the pinch-to-zoom,
-  // and it works identically on both platforms.
+  // and it works identically on both platforms. The chip is readout only:
+  // it flashes while pinching and fades out; there is no slider.
   const zoomChipOpacity = useSharedValue(0);
 
   const zoomChipStyle = useAnimatedStyle(() => ({
@@ -256,11 +208,6 @@ export default function PetSpotterLive({
     setZoom(value);
     zoomChipOpacity.value = 1;
     zoomChipOpacity.value = withDelay(1300, withTiming(0, { duration: 220 }));
-  };
-
-  /** Drag handler for the zoom slider — plain responders, no PanResponder. */
-  const handleZoomDrag = (event: GestureResponderEvent) => {
-    applyZoom(event.nativeEvent.locationX / ZOOM_W);
   };
 
   // ---- Focus box placement ------------------------------------------------
@@ -293,8 +240,8 @@ export default function PetSpotterLive({
     );
   };
 
-  // Camera up for the first time (or back after a handover): show the box
-  // parked at the center.
+  // Camera up for the first time (or back after leaving the screen): show
+  // the box parked at the center.
   const cameraUp = Boolean(permission?.granted) && focused;
   useEffect(() => {
     if (!cameraUp || !viewSize.w || !viewSize.h) return;
@@ -309,7 +256,9 @@ export default function PetSpotterLive({
     const { w, h } = viewSizeRef.current;
     if (!w || !h) return;
     // The preview fills the view ("cover"), so the photo is cropped: scale
-    // the photo up until both dimensions cover the view.
+    // the photo up until both dimensions cover the view. Zoom is applied
+    // natively by the camera BEFORE capture, so this mapping stays valid
+    // at any zoom level.
     const scale = Math.max(w / photoW, h / photoH);
     const shownW = photoW * scale;
     const shownH = photoH * scale;
@@ -322,7 +271,7 @@ export default function PetSpotterLive({
     const bh = pet.height * shownH;
 
     const pad = 10; // grow the box slightly so brackets sit outside the pet
-    const yMin = variant === "panel" ? 44 : 12; // keep the badge visible
+    const yMin = 12; // keep the badge visible
     const spring = { damping: 26, stiffness: 320, mass: 0.9 };
     boxX.value = withSpring(clamp(x - pad, 4, Math.max(4, w - 64)), spring);
     boxY.value = withSpring(clamp(y - pad, yMin, Math.max(yMin, h - 64)), spring);
@@ -342,27 +291,15 @@ export default function PetSpotterLive({
   };
 
   // ---- Tap + pinch (one responder layer over the preview) -----------------
-  /** Park the exposure slider next to the focus ring (flips near the edge). */
-  const showExposureAt = (x: number, y: number) => {
-    const { w, h } = viewSizeRef.current;
-    const onRight = x + RING / 2 + TRACK_W + 26 <= w;
-    const targetX = onRight ? x + RING / 2 + 18 : x - RING / 2 - TRACK_W - 18;
-    const targetY = clamp(y - TRACK_H / 2, 8, Math.max(8, h - TRACK_H - 8));
-    slideX.value = targetX; // jump beside the new ring, like the ring itself
-    slideY.value = targetY;
-    sliderOpacity.value = 1;
-    sliderOpacity.value = withDelay(3200, withTiming(0, { duration: 260 }));
-  };
-
   const handleTapFocus = (event: GestureResponderEvent) => {
     const { w, h } = viewSizeRef.current;
     if (!w || !h) return;
     const half = RING / 2 + 8;
-    const topLimit = variant === "full" ? insets.top + 64 + half : 12 + half;
-    const bottomLimit = variant === "full" ? h - insets.bottom - 240 : h - 12;
+    const topLimit = insets.top + 64 + half;
+    const bottomLimit = h - insets.bottom - 240;
     // pageX/pageY are root-view coordinates; measure the container's window
     // position on every tap so local coordinates stay exact even when the
-    // panel scrolls or the screen re-renders.
+    // screen re-renders.
     const view = containerRef.current;
     if (!view) return;
     view.measureInWindow((winX, winY) => {
@@ -380,7 +317,6 @@ export default function PetSpotterLive({
       ringScale.value = withSpring(1, { damping: 15, stiffness: 240 });
       ringOpacity.value = 1;
       ringOpacity.value = withDelay(650, withTiming(0, { duration: 180 }));
-      showExposureAt(x, y);
     });
   };
 
@@ -399,7 +335,7 @@ export default function PetSpotterLive({
       }
       return;
     }
-    // Single finger: remember whether this is a real drag (scroll attempt)
+    // Single finger: remember whether this is a real drag (swipe attempt)
     // so a flick does not drop a focus ring when it ends.
     const drag = dragRef.current;
     const px = event.nativeEvent.pageX;
@@ -418,6 +354,7 @@ export default function PetSpotterLive({
     const wasDrag = dragRef.current.much;
     pinchRef.current = { active: false, baseDist: 0, baseZoom: 0 };
     dragRef.current = { init: false, sx: 0, sy: 0, much: false };
+    // A pinch or a swipe never triggers tap-to-focus.
     if (!wasPinch && !wasDrag) handleTapFocus(event);
   };
 
@@ -427,8 +364,9 @@ export default function PetSpotterLive({
     aliveRef.current = true;
 
     (async () => {
-      // loadPetDetector() is an app-wide singleton: if the root layout
-      // already pre-warmed it, this resolves immediately.
+      // loadPetDetector() is an app-wide singleton: the root layout
+      // pre-warmed it at startup, so this resolves immediately unless the
+      // warm-up is still running on a very first launch.
       const detector = await loadPetDetector();
       if (!aliveRef.current) return;
       detectorRef.current = detector;
@@ -538,7 +476,6 @@ export default function PetSpotterLive({
         modelStatus === "unavailable" && {
           backgroundColor: "rgba(217,111,36,0.85)",
         },
-        variant === "panel" && styles.statusChipPanel,
       ]}
     >
       <Text style={styles.statusChipText} numberOfLines={1}>
@@ -549,13 +486,10 @@ export default function PetSpotterLive({
 
   const zoomPercent = Math.round(zoom * 100);
 
-  // Fallbacks: waking up / permission card (panel and full share them).
+  // Fallbacks: waking up / permission card.
   if (!permission) {
     return (
-      <View
-        style={[variant === "panel" ? styles.panel : styles.full, styles.fallbackWrap]}
-        onLayout={onLayout}
-      >
+      <View style={[styles.full, styles.fallbackWrap]} onLayout={onLayout}>
         <Text style={styles.wakingText}>Waking the camera…</Text>
       </View>
     );
@@ -563,10 +497,7 @@ export default function PetSpotterLive({
 
   if (!permission.granted) {
     return (
-      <View
-        style={[variant === "panel" ? styles.panel : styles.full, styles.fallbackWrap]}
-        onLayout={onLayout}
-      >
+      <View style={[styles.full, styles.fallbackWrap]} onLayout={onLayout}>
         <View style={styles.permissionCard}>
           <Text style={styles.permissionTitle}>Camera access needed</Text>
           <Text style={styles.permissionBody}>
@@ -590,7 +521,7 @@ export default function PetSpotterLive({
   return (
     <View
       ref={containerRef}
-      style={variant === "panel" ? styles.panel : styles.full}
+      style={styles.full}
       onLayout={onLayout}
     >
       {/* Tap anywhere on the preview to focus; move two fingers to zoom.
@@ -633,106 +564,37 @@ export default function PetSpotterLive({
         <View style={styles.cornerBR} />
       </Animated.View>
 
-      {/* Exposure slider beside the focus ring */}
-      <Animated.View pointerEvents="box-none" style={[styles.sliderWrap, sliderStyle]}>
-        <View
-          style={styles.exposureTrack}
-          onStartShouldSetResponder={() => true}
-          onResponderGrant={handleExposureDrag}
-          onResponderMove={handleExposureDrag}
-        >
-          <View style={styles.exposureLine} />
-          <View
-            style={[
-              styles.exposureThumb,
-              { top: (1 - (exposure + 100) / 200) * (TRACK_H - 26) },
-            ]}
-          />
-        </View>
-        <Pressable
-          onPress={() => setExposure(0)}
-          style={styles.exposureValue}
-          accessibilityLabel={`Exposure ${exposure > 0 ? "+" : ""}${exposure} — tap to reset`}
-        >
-          <Text style={styles.exposureValueText}>
-            {exposure > 0 ? "+" : ""}
-            {exposure}
-          </Text>
-        </Pressable>
+      {/* Transient zoom readout: flashes while pinching, then fades out. */}
+      <Animated.View
+        pointerEvents="none"
+        style={[styles.zoomChip, { left: 20, bottom: insets.bottom + 24 }, zoomChipStyle]}
+      >
+        <Text style={styles.zoomChipText}>Zoom {zoomPercent}%</Text>
       </Animated.View>
 
-      {/* Zoom slider + readout chip */}
+      {/* Status chip between the screen's own top buttons */}
       <View
+        style={[styles.fullChipWrap, { top: insets.top + 10 }]}
         pointerEvents="box-none"
-        style={[
-          styles.zoomWrap,
-          variant === "panel"
-            ? { left: 16, bottom: 16 }
-            : { left: 20, bottom: insets.bottom + 24 },
-        ]}
       >
-        <Animated.View pointerEvents="none" style={[styles.zoomChip, zoomChipStyle]}>
-          <Text style={styles.zoomChipText}>Zoom {zoomPercent}%</Text>
-        </Animated.View>
-        <View
-          style={styles.zoomTrack}
-          onStartShouldSetResponder={() => true}
-          onResponderGrant={handleZoomDrag}
-          onResponderMove={handleZoomDrag}
-        >
-          <View style={styles.zoomFill} />
-          <View style={[styles.zoomThumb, { left: zoom * (ZOOM_W - 22) }]} />
-        </View>
+        {chip}
       </View>
 
-      {/* Panel extras: compact status chip + capture affordance */}
-      {variant === "panel" && (
-        <>
-          <View style={styles.panelChipWrap} pointerEvents="box-none">
-            {chip}
-          </View>
-          {onCapture && (
-            <Pressable
-              onPress={onCapture}
-              style={({ pressed }) => [
-                styles.panelCapture,
-                pressed && { transform: [{ scale: 0.92 }] },
-              ]}
-              accessibilityLabel="Open the capture camera"
-            >
-              <CameraIcon size={22} color="#FFFFFF" />
-            </Pressable>
-          )}
-        </>
-      )}
-
-      {/* Full variant: status chip between the screen's own top buttons */}
-      {variant === "full" && (
-        <View
-          style={[styles.fullChipWrap, { top: insets.top + 10 }]}
-          pointerEvents="box-none"
-        >
-          {chip}
-        </View>
-      )}
-
-      {/* Full variant: hint line above the shutter */}
-      {variant === "full" && (
-        <Text
-          style={[styles.hintText, { bottom: insets.bottom + 212 }]}
-          pointerEvents="none"
-        >
-          {modelStatus === "ready"
-            ? labelText
-              ? "Locked on! Shutter works anytime"
-              : "Point at a cat or dog — the box will find them"
-            : modelStatus === "slow"
-              ? "Spotter checks each photo you take"
-              : modelStatus === "unavailable"
-                ? `Shutter works anytime — spotter ${shortSpotterReason()}`
-                : "Shutter works anytime"}
-        </Text>
-      )}
+      {/* Hint line above the shutter */}
+      <Text
+        style={[styles.hintText, { bottom: insets.bottom + 212 }]}
+        pointerEvents="none"
+      >
+        {modelStatus === "ready"
+          ? labelText
+            ? "Locked on! Shutter works anytime"
+            : "Point at a cat or dog — the box will find them"
+          : modelStatus === "slow"
+            ? "Spotter checks each photo you take"
+            : modelStatus === "unavailable"
+              ? `Shutter works anytime — spotter ${shortSpotterReason()}`
+              : "Shutter works anytime"}
+      </Text>
     </View>
   );
 }
@@ -741,13 +603,6 @@ const styles = StyleSheet.create({
   full: {
     flex: 1,
     backgroundColor: "#12100D",
-  },
-  panel: {
-    width: "100%",
-    aspectRatio: 16 / 10,
-    backgroundColor: "#12100D",
-    borderRadius: 24,
-    overflow: "hidden",
   },
   fallbackWrap: {
     alignItems: "center",
@@ -796,20 +651,10 @@ const styles = StyleSheet.create({
     alignSelf: "flex-start",
     maxWidth: "100%",
   },
-  statusChipPanel: {
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-  },
   statusChipText: {
     color: "#FFFFFF",
     fontSize: 12,
     fontWeight: "700",
-  },
-  panelChipWrap: {
-    position: "absolute",
-    top: 12,
-    left: 12,
-    right: 70,
   },
   fullChipWrap: {
     position: "absolute",
@@ -891,97 +736,17 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontWeight: "800",
   },
-  sliderWrap: {
-    position: "absolute",
-    left: 0,
-    top: 0,
-    width: TRACK_W,
-    alignItems: "center",
-  },
-  exposureTrack: {
-    width: TRACK_W,
-    height: TRACK_H,
-    borderRadius: 22,
-    backgroundColor: "rgba(18,16,13,0.55)",
-    alignItems: "center",
-    justifyContent: "center",
-  },
-  exposureLine: {
-    position: "absolute",
-    top: 14,
-    bottom: 14,
-    width: 2,
-    borderRadius: 1,
-    backgroundColor: "rgba(255,255,255,0.4)",
-  },
-  exposureThumb: {
-    position: "absolute",
-    width: 26,
-    height: 26,
-    borderRadius: 13,
-    backgroundColor: "#FFFFFF",
-  },
-  exposureValue: {
-    marginTop: 6,
-    backgroundColor: "rgba(18,16,13,0.55)",
-    borderRadius: 999,
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-  },
-  exposureValueText: {
-    color: "#FFFFFF",
-    fontSize: 11,
-    fontWeight: "800",
-  },
-  zoomWrap: {
-    position: "absolute",
-    width: ZOOM_W,
-  },
   zoomChip: {
-    alignSelf: "flex-start",
+    position: "absolute",
     backgroundColor: "rgba(18,16,13,0.55)",
     borderRadius: 999,
     paddingHorizontal: 10,
     paddingVertical: 4,
-    marginBottom: 6,
   },
   zoomChipText: {
     color: "#FFFFFF",
     fontSize: 11,
     fontWeight: "800",
-  },
-  zoomTrack: {
-    width: ZOOM_W,
-    height: 22,
-    borderRadius: 11,
-    backgroundColor: "rgba(18,16,13,0.55)",
-    justifyContent: "center",
-  },
-  zoomFill: {
-    position: "absolute",
-    left: 4,
-    right: 4,
-    height: 2,
-    borderRadius: 1,
-    backgroundColor: "rgba(255,255,255,0.4)",
-  },
-  zoomThumb: {
-    position: "absolute",
-    width: 22,
-    height: 22,
-    borderRadius: 11,
-    backgroundColor: "#FFFFFF",
-  },
-  panelCapture: {
-    position: "absolute",
-    right: 14,
-    bottom: 14,
-    width: 44,
-    height: 44,
-    borderRadius: 22,
-    backgroundColor: colors.accent,
-    alignItems: "center",
-    justifyContent: "center",
   },
   hintText: {
     position: "absolute",

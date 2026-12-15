@@ -2,10 +2,11 @@
  * The capture screen: full-bleed Pet Spotter Live view + the shutter flow.
  *
  * Everything about the LIVE camera — the homing focus box, the percentage
- * badge, tap-to-focus, exposure and zoom — lives in the shared
- * PetSpotterLive component (the home screen runs the same view as a panel).
- * This file only adds the capture chrome: close button, shutter-sound
- * toggle, shutter button and the "who did you meet?" confirm sheet.
+ * badge, tap-to-focus and pinch-to-zoom — lives in the shared
+ * PetSpotterLive component. This is the only camera surface in the app;
+ * the Collection tab holds no camera at all. This file adds the capture
+ * chrome: close button, shutter-sound toggle, shutter button and the
+ * "who did you meet?" confirm sheet.
  */
 import { useEffect, useRef, useState } from "react";
 import {
@@ -191,9 +192,8 @@ export default function CameraScreen() {
 
   return (
     <View style={styles.screen}>
-      {/* The live view: spotter box, percentage, tap-focus, exposure, zoom */}
+      {/* The live view: spotter box, percentage, tap-focus, pinch-zoom */}
       <PetSpotterLive
-        variant="full"
         cameraRef={cameraRef}
         suspended={!!captured || saving}
       />
