@@ -1,0 +1,46 @@
+Starting project at /home/z/my-project/pocket-pals-app
+Using src/app as the root directory for Expo Router.
+Starting Metro Bundler
+
+Waiting on http://localhost:8081
+
+Logs for your project will appear below.
+Android Bundled 16000ms node_modules/expo-router/entry.js (1568 modules)
+Web Bundled 8181ms node_modules/expo-router/entry.js (888 modules)
+Web Bundled 7697ms node_modules/expo-router/entry.js (888 modules)
+Web Bundled 28ms node_modules/expo-router/entry.js (1 module)
+Web Bundling failed 69ms node_modules/expo-sqlite/web/worker.ts (1 module)
+Unable to resolve "./wa-sqlite/wa-sqlite.wasm" from "node_modules/expo-sqlite/web/worker.ts"
+[0m [90m 21 |[39m [36mimport[39m [33mWaSQLiteFactory[39m [36mfrom[39m [32m'./wa-sqlite/wa-sqlite'[39m[33m;[39m
+ [90m 22 |[39m [90m// @ts-expect-error wasm module is not typed[39m
+[31m[1m>[22m[39m[90m 23 |[39m [36mimport[39m wasmModule [36mfrom[39m [32m'./wa-sqlite/wa-sqlite.wasm'[39m[33m;[39m
+ [90m    |[39m                         [31m[1m^[22m[39m
+ [90m 24 |[39m [36mimport[39m {
+ [90m 25 |[39m   type [33mConfigureWorkerMessage[39m[33m,[39m
+ [90m 26 |[39m   type [33mInitWorkerMessage[39m[33m,[39m[0m
+
+Import stack:
+
+ node_modules/expo-sqlite/web/worker.ts
+ | import "./wa-sqlite/wa-sqlite.wasm"
+
+ node_modules/expo-sqlite/web/SQLiteModule.ts
+ | import "./worker"
+
+ node_modules/expo-sqlite/build/ExpoSQLite.web.js
+ | import "../web/SQLiteModule"
+
+ node_modules/expo-sqlite/build/SQLiteDatabase.js
+ | import "./ExpoSQLite"
+
+ node_modules/expo-sqlite/build/index.js
+ | import "./SQLiteDatabase"
+
+ src/lib/database.ts
+ | import "expo-sqlite"
+
+ src/app/stats.tsx
+ | import "@/lib/database"
+
+ src/app (require.context)
+
