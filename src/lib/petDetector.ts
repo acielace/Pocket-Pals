@@ -9,9 +9,9 @@
  *
  * 1. `@tensorflow/tfjs-react-native` is imported first, inside a try block.
  *    It registers the GPU backend ("rn-webgl" via expo-gl) and patches the
- *    platform so tfjs works on React Native. If it ever fails, tf quietly
- *    falls back to the CPU backend — everything below still works, just
- *    slower, and the camera marks the detector as "slow".
+ *    platform so tfjs works on React Native. If it ever fails, the CPU
+ *    backend is registered explicitly as the fallback — everything below
+ *    still works, just slower, and the camera marks the detector as "slow".
  *
  * 2. THE MODEL IS BUNDLED WITH THE APP. model.json is inlined by Metro and
  *    the five weight shards live in assets/models/ssd-mobilenetv2/ (loaded
@@ -21,20 +21,35 @@
  *    a network fetch remains only as a belt-and-braces fallback if the
  *    bundled assets could not be read on some device.
  *
- * 3. JPEG pixels are decoded with the pure-JS jpeg-js decoder (no native
+ * 3. WEIGHT SHARDS ARE READ AS NATIVE BYTES. The `expo-file-system` File API
+ *    returns a Uint8Array straight from the native side — there is no
+ *    base64 round-trip and no JavaScript decode loop for the multi-megabyte
+ *    weights, which used to freeze the UI thread for a visible moment at
+ *    every launch. (Only the small JPEG detection frames still use a base64
+ *    decode, where the payload is a few dozen kilobytes.)
+ *
+ * 4. THE WHOLE LOAD IS COOPERATIVE. All JavaScript runs on one thread, so a
+ *    warm-up that hogged it made tab switching stutter. Instead the load
+ *    starts only after the launch animations have settled
+ *    (InteractionManager), and every expensive phase — the library imports,
+ *    backend setup, model load, warm-up inference — is separated by small
+ *    yields to the UI. Navigation and rendering stay responsive throughout.
+ *
+ * 5. JPEG pixels are decoded with the pure-JS jpeg-js decoder (no native
  *    code needed inside Expo Go).
  *
- * 4. Every risky step is wrapped: if anything throws, loadPetDetector()
+ * 6. Every risky step is wrapped: if anything throws, loadPetDetector()
  *    resolves to null and the camera simply keeps its centered focus box.
  *    The app can never crash because of TensorFlow.
  */
 /* eslint-disable @typescript-eslint/no-require-imports -- require() is how
    Metro registers bundled binary assets (.bin shards); there is no import
    syntax for them. */
+import { File } from "expo-file-system";
 import { Asset } from "expo-asset";
 import * as FileSystem from "expo-file-system/legacy";
 
-import type * as tfTypes from "@tensorflow/tfjs";
+import type * as tfTypes from "@tensorflow/tfjs-core";
 
 /** Bundled model definition — Metro inlines the JSON at build time. */
 import bundledModelJson from "../../assets/models/ssd-mobilenetv2/model.json";
@@ -79,7 +94,8 @@ export interface PetDetector {
   slow: boolean;
 }
 
-/** One load attempt for the whole app — the result is remembered. */
+/** One load attempt for the whole app — the result is remembered, so the
+    model initializes exactly once and is reused by every camera open. */
 let detectorPromise: Promise<PetDetector | null> | null = null;
 
 /** Short human-readable reason for the last failed load (for the camera UI). */
@@ -101,32 +117,84 @@ export function loadPetDetector(): Promise<PetDetector | null> {
   return detectorPromise;
 }
 
+/**
+ * A tiny pause that hands the JS thread back to the UI: the frame callback
+ * lets pending renders flush, and setImmediate resumes us right after them.
+ * Sprinkled between the expensive warm-up phases this is what keeps tab
+ * switching smooth while the detection model prepares itself.
+ */
+function yieldToUI(): Promise<void> {
+  return new Promise<void>((resolve) => {
+    requestAnimationFrame(() => setImmediate(resolve));
+  });
+}
+
+/**
+ * The launch gate: resume as soon as the JS thread has gone idle — i.e. the
+ * first render and the launch navigation have settled — so the model warm-up
+ * never competes with them. requestIdleCallback is the RN-sanctioned way to
+ * wait for idle (InteractionManager was removed from react-native core);
+ * the timeout is only a safety net that guarantees progress if a device
+ * never reports an idle frame.
+ */
+function whenThreadIsIdle(timeoutMs = 2000): Promise<void> {
+  return new Promise<void>((resolve) => {
+    const id = requestIdleCallback(() => resolve(), { timeout: timeoutMs });
+    // Belt and braces: some devices report idle events sparsely.
+    setTimeout(resolve, timeoutMs + 250);
+    void id;
+  });
+}
+
 async function loadDetector(): Promise<PetDetector | null> {
   try {
+    // Never fight the launch itself: wait for the thread to go idle (the
+    // first render and navigation have settled) before spending real time.
+    await whenThreadIsIdle();
+    await yieldToUI();
+
     // Registers the GPU backend. If this package or expo-gl fails on a
-    // particular phone, we continue on the CPU backend — slower but alive.
-    // We import the platform module directly instead of the package index:
-    // the index also re-exports bundle_resource_io, whose require of
-    // react-native-fs (a native-only module that does not exist in Expo Go)
-    // breaks the whole bundle. The platform module alone registers the
-    // rn-webgl backend and the binary-capable fetch — everything we need.
+    // particular phone, we register the plain CPU backend below — slower
+    // but alive. We import the platform module directly instead of the
+    // package index: the index also re-exports bundle_resource_io, whose
+    // require of react-native-fs (a native-only module that does not exist
+    // in Expo Go) breaks the whole bundle. The platform module alone
+    // registers the rn-webgl backend and the binary-capable fetch.
     try {
       await import("@tensorflow/tfjs-react-native/dist/platform_react_native.js");
     } catch (gpuError) {
       console.warn("Spotter GPU backend unavailable, using CPU:", gpuError);
+      // The CPU kernels normally arrive with the platform module; make
+      // sure they exist even when that import failed outright.
+      try {
+        await import("@tensorflow/tfjs-backend-cpu");
+      } catch {
+        // No backend at all — the tf calls below will reject and the
+        // camera keeps its centered idle box.
+      }
     }
+    await yieldToUI();
 
-    const tf = (await import("@tensorflow/tfjs")) as typeof tfTypes;
+    // Import exactly the pieces we need — core + converter. The old full
+    // "@tensorflow/tfjs" entry point additionally parsed the layers, data
+    // and gradients packages on the main thread for nothing: COCO-SSD
+    // inference only ever touches core ops and the graph loader.
+    const tf = await import("@tensorflow/tfjs-core");
+    const tfconv = await import("@tensorflow/tfjs-converter");
+    await yieldToUI();
     const jpeg = await import("jpeg-js");
     const { ObjectDetection } = await import("@tensorflow-models/coco-ssd");
+    await yieldToUI();
 
     await tf.ready(); // picks the fastest backend this phone offers
     const slow = tf.getBackend() === "cpu";
+    await yieldToUI();
 
     const detector = new ObjectDetection("lite_mobilenet_v2") as any;
-    const model = await tf.loadGraphModel(MODEL_URL, {
+    const model = await tfconv.loadGraphModel(MODEL_URL, {
       fetchFunc: rnFetch as any,
     });
+    await yieldToUI();
 
     // Warm-up run (what the library's own load() would do) so the first
     // real detection is not slow. The model expects int32 pixels — a float
@@ -207,8 +275,8 @@ function decodeJpeg(
 /**
  * A fetch() look-alike tfjs can use on a phone — fully offline-first:
  * 1. model.json  -> served straight from the bundled copy (zero I/O)
- * 2. weight shards -> read from the document-folder cache; if missing,
- *    copied there once from the bundled assets, then read back as Base64
+ * 2. weight shards -> read from the document-folder cache as native bytes;
+ *    if missing, copied there once from the bundled assets, then read back
  * 3. only if both fail (e.g. assets unreadable) -> network download
  */
 async function rnFetch(path: string): Promise<any> {
@@ -228,7 +296,7 @@ async function rnFetch(path: string): Promise<any> {
   const cachedName = fileName.endsWith(".bin") ? fileName : `${fileName}.bin`;
   const target = `${MODEL_DIR}${cachedName}`;
 
-  // 1. Fast path: the offline cache copy.
+  // 1. Fast path: the offline cache copy, read as native bytes.
   const cachedBytes = await readBytesIfThere(target);
   if (cachedBytes) return bytesResponse(cachedBytes);
 
@@ -256,15 +324,16 @@ async function rnFetch(path: string): Promise<any> {
   throw new Error(`Could not read model shard ${cachedName}`);
 }
 
-/** Read a cache file as bytes; null when it does not exist or is unreadable. */
+/**
+ * Read a cache file as raw bytes via the native File API; null when it does
+ * not exist or is unreadable. No base64, no JavaScript decode loop — the
+ * multi-megabyte weights never travel through a string on the JS thread.
+ */
 async function readBytesIfThere(path: string): Promise<Uint8Array | null> {
   try {
-    const info = await FileSystem.getInfoAsync(path);
-    if (!info.exists) return null;
-    const base64 = await FileSystem.readAsStringAsync(path, {
-      encoding: FileSystem.EncodingType.Base64,
-    });
-    return base64ToBytes(base64);
+    const file = new File(path);
+    if (!file.exists) return null;
+    return await file.bytes();
   } catch {
     return null;
   }
@@ -272,11 +341,17 @@ async function readBytesIfThere(path: string): Promise<Uint8Array | null> {
 
 /** Wrap raw bytes in the tiny Response-like object tfjs expects. */
 function bytesResponse(bytes: Uint8Array): any {
+  // tfjs reads the ArrayBuffer wholesale — make sure the view covers all of
+  // it, so the weights can never silently misalign.
+  const buffer =
+    bytes.byteLength === bytes.buffer.byteLength
+      ? bytes.buffer
+      : bytes.slice().buffer;
   return {
     ok: true,
     status: 200,
     json: async () => ({}),
-    arrayBuffer: async () => bytes.buffer,
+    arrayBuffer: async () => buffer,
   };
 }
 

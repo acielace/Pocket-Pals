@@ -15,15 +15,22 @@
  *  - the homing focus box: parked at the exact center when idle, gliding
  *    onto the pet (with the percentage badge riding INSIDE the box, so
  *    both always share the same coordinates) and back to center when the
- *    pet leaves
+ *    pet leaves. Detection results only ever write TARGET coordinates; a
+ *    frame callback then eases the box toward them every animation frame,
+ *    so the box follows the animal continuously instead of jumping once
+ *    per detection cycle
  *  - tap-to-focus ring
- *  - zoom: pinch with two fingers only (0..1 of the hardware range,
- *    clamped by the camera itself) with a transient readout chip
+ *  - zoom: a NATIVE pinch gesture from react-native-gesture-handler
+ *    (two fingers, 0..1 of the hardware range, clamped by the camera
+ *    itself) with a transient readout chip. The gesture math runs on the
+ *    UI thread as a worklet — it keeps streaming even when the JS thread
+ *    is busy — and the JS side only receives the throttled result that is
+ *    sent down to the CameraView's zoom prop
  */
 /* eslint-disable react-hooks/immutability -- Reanimated shared values are
    mutated through `.value = ...` by design (the official Reanimated API);
    the React Hooks purity rule cannot model that and flags every write. */
-import { useCallback, useEffect, useRef, useState, type ComponentRef } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ComponentRef } from "react";
 import {
   AppState,
   Pressable,
@@ -38,13 +45,16 @@ import { CameraView, useCameraPermissions } from "expo-camera";
 import { manipulateAsync } from "expo-image-manipulator";
 import * as FileSystem from "expo-file-system/legacy";
 import Animated, {
-  Easing,
+  runOnJS,
+  useAnimatedReaction,
   useAnimatedStyle,
+  useFrameCallback,
   useSharedValue,
   withDelay,
   withSpring,
   withTiming,
 } from "react-native-reanimated";
+import { Gesture, GestureDetector } from "react-native-gesture-handler";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import {
@@ -117,8 +127,7 @@ export default function PetSpotterLive({
   const zoomRef = useRef(0);
   const placedRef = useRef(false);
   const autoAskedRef = useRef(false);
-  const pinchRef = useRef({ active: false, baseDist: 0, baseZoom: 0 });
-  const dragRef = useRef({ init: false, sx: 0, sy: 0, much: false });
+  const dragRef = useRef({ init: false, sx: 0, sy: 0, much: false, two: false });
   const viewSizeRef = useRef({ w: 0, h: 0 });
   const appStateRef = useRef("active");
 
@@ -153,6 +162,42 @@ export default function PetSpotterLive({
   const boxH = useSharedValue(IDLE_SIZE);
   const boxOpacity = useSharedValue(0);
   const labelOpacity = useSharedValue(0);
+
+  // Detection results write these TARGETS (view coordinates); the frame
+  // callback below glides the rendered box toward them every frame, so a
+  // new detection never teleports the box and the box keeps moving toward
+  // the latest known position between detection cycles.
+  const targetX = useSharedValue(0);
+  const targetY = useSharedValue(0);
+  const targetW = useSharedValue(IDLE_SIZE);
+  const targetH = useSharedValue(IDLE_SIZE);
+
+  // ---- Continuous tracking (runs on the UI thread) -----------------------
+  // Every animation frame the box eases a little toward its target — an
+  // exponential approach (time-based, frame-rate independent). The result
+  // is Google-Camera-style pursuit: the box follows the pet as it moves,
+  // size changes glide along, jitter from noisy detections is filtered,
+  // and returning to the idle center is a smooth glide too. The worklet
+  // bails out early once converged, so idle frames cost nothing.
+  useFrameCallback((frameInfo) => {
+    const dt = Math.min(frameInfo.timeSincePreviousFrame ?? 16.7, 50) / 1000;
+    const kPos = 1 - Math.exp(-dt * 13);
+    const kSize = 1 - Math.exp(-dt * 11);
+    const dx = targetX.value - boxX.value;
+    const dy = targetY.value - boxY.value;
+    const dw = targetW.value - boxW.value;
+    const dh = targetH.value - boxH.value;
+    if (
+      dx * dx + dy * dy < 0.25 &&
+      dw * dw + dh * dh < 0.25
+    ) {
+      return; // already at the target — skip the frame
+    }
+    boxX.value += dx * kPos;
+    boxY.value += dy * kPos;
+    boxW.value += dw * kSize;
+    boxH.value += dh * kSize;
+  });
 
   const boxStyle = useAnimatedStyle(() => ({
     left: boxX.value,
@@ -190,10 +235,19 @@ export default function PetSpotterLive({
   // expo-camera maps the zoom prop (0..1) onto the hardware zoom range and
   // clamps it there, so the hardware minimum/maximum is always respected.
   // Verified against the SDK 58 source: CameraView ships NO native pinch
-  // gesture at all (neither iOS nor Android), so the two-finger gesture
-  // below — implemented in the responder layer — is the pinch-to-zoom,
-  // and it works identically on both platforms. The chip is readout only:
-  // it flashes while pinching and fades out; there is no slider.
+  // gesture of its own, and the JS responder system does not reliably
+  // deliver multi-touch moves (facebook/react-native#22680) — which is why
+  // the old responder-based pinch never zoomed on device. The pinch below
+  // is therefore react-native-gesture-handler's NATIVE pinch recognizer:
+  // the two-finger tracking runs on the UI thread as a worklet (it keeps
+  // streaming even while the JS thread is busy), and only the throttled
+  // result crosses back to JS to feed the CameraView's zoom prop, which
+  // applies it to the actual capture session. zoomSV is the UI-thread
+  // source of truth; the zoom state mirrors it for the prop.
+  const zoomSV = useSharedValue(0);
+  const pinchBaseSV = useSharedValue(0);
+  /** True while the native pinch gesture is actually zooming (UI thread). */
+  const pinchActiveSV = useSharedValue(false);
   const zoomChipOpacity = useSharedValue(0);
 
   const zoomChipStyle = useAnimatedStyle(() => ({
@@ -201,14 +255,49 @@ export default function PetSpotterLive({
   }));
 
   /** Apply a zoom change (throttled) and flash the readout chip. */
-  const applyZoom = (next: number) => {
-    const value = clamp(next, 0, 1);
+  const applyZoom = (value: number) => {
     if (Math.abs(value - zoomRef.current) < 0.01) return;
     zoomRef.current = value;
     setZoom(value);
     zoomChipOpacity.value = 1;
     zoomChipOpacity.value = withDelay(1300, withTiming(0, { duration: 220 }));
   };
+
+  const pinchGesture = useMemo(
+    () =>
+      Gesture.Pinch()
+        .onStart(() => {
+          // Remember the zoom this gesture started from. e.scale is the
+          // finger spread relative to the first two-finger frame (starts
+          // at 1 every gesture).
+          pinchBaseSV.value = zoomSV.value;
+          pinchActiveSV.value = true;
+        })
+        .onUpdate((event) => {
+          // Additive in the spread: zoom = start + (scale - 1) * gain.
+          // The old multiplicative map (start * scale) could never leave 0
+          // when the session had not zoomed yet — one of the reasons the
+          // pinch was dead. A gain of 0.5 means doubling the finger spread
+          // covers half the hardware range; every update is clamped so the
+          // hardware minimum/maximum is always respected.
+          const next = pinchBaseSV.value + (event.scale - 1) * 0.5;
+          zoomSV.value = next < 0 ? 0 : next > 1 ? 1 : next;
+        })
+        .onFinalize(() => {
+          pinchActiveSV.value = false;
+        }),
+    [zoomSV, pinchBaseSV, pinchActiveSV]
+  );
+
+  // UI thread -> JS: only meaningful zoom steps cross the bridge and re-render.
+  useAnimatedReaction(
+    () => zoomSV.value,
+    (value, previous) => {
+      if (previous !== null && Math.abs(value - previous) < 0.005) return;
+      runOnJS(applyZoom)(value);
+    },
+    [applyZoom]
+  );
 
   // ---- Focus box placement ------------------------------------------------
   /** Park the box at the exact center of the camera preview. */
@@ -217,13 +306,12 @@ export default function PetSpotterLive({
     if (!w || !h) return;
     const x = (w - IDLE_SIZE) / 2;
     const y = (h - IDLE_SIZE) / 2;
-    const glide = { duration: 550, easing: Easing.inOut(Easing.quad) };
-    if (animated && placedRef.current) {
-      boxX.value = withTiming(x, glide);
-      boxY.value = withTiming(y, glide);
-      boxW.value = withTiming(IDLE_SIZE, glide);
-      boxH.value = withTiming(IDLE_SIZE, glide);
-    } else {
+    targetX.value = x;
+    targetY.value = y;
+    targetW.value = IDLE_SIZE;
+    targetH.value = IDLE_SIZE;
+    if (!animated || !placedRef.current) {
+      // First placement of the session: appear in place, no glide.
       boxX.value = x;
       boxY.value = y;
       boxW.value = IDLE_SIZE;
@@ -251,7 +339,7 @@ export default function PetSpotterLive({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [cameraUp, viewSize.w, viewSize.h]);
 
-  /** Glide the box onto a pet's bounding box (photo coords → view coords). */
+  /** Aim the box at a pet's bounding box (photo coords → view coords). */
   const lockOn = (pet: PetBox, photoW: number, photoH: number) => {
     const { w, h } = viewSizeRef.current;
     if (!w || !h) return;
@@ -272,11 +360,12 @@ export default function PetSpotterLive({
 
     const pad = 10; // grow the box slightly so brackets sit outside the pet
     const yMin = 12; // keep the badge visible
-    const spring = { damping: 26, stiffness: 320, mass: 0.9 };
-    boxX.value = withSpring(clamp(x - pad, 4, Math.max(4, w - 64)), spring);
-    boxY.value = withSpring(clamp(y - pad, yMin, Math.max(yMin, h - 64)), spring);
-    boxW.value = withSpring(clamp(bw + pad * 2, 64, Math.max(64, w - 8)), spring);
-    boxH.value = withSpring(clamp(bh + pad * 2, 64, Math.max(64, h - 8)), spring);
+    // Only the TARGETS move here — the frame callback carries the rendered
+    // box there smoothly, even while this detection cycle is still running.
+    targetX.value = clamp(x - pad, 4, Math.max(4, w - 64));
+    targetY.value = clamp(y - pad, yMin, Math.max(yMin, h - 64));
+    targetW.value = clamp(bw + pad * 2, 64, Math.max(64, w - 8));
+    targetH.value = clamp(bh + pad * 2, 64, Math.max(64, h - 8));
     setLabelText(
       `${pet.label === "cat" ? "Cat" : "Dog"} · ${Math.round(pet.score * 100)}%`
     );
@@ -290,7 +379,11 @@ export default function PetSpotterLive({
     labelOpacity.value = withTiming(0, { duration: 200 });
   };
 
-  // ---- Tap + pinch (one responder layer over the preview) -----------------
+  // ---- Tap (one responder layer over the preview) -------------------------
+  // Tap-to-focus stays on the JS responder layer because single-finger
+  // delivery works everywhere; the two-finger pinch now lives in the native
+  // gesture above. A touch session that ever saw two fingers (or an active
+  // native pinch) never drops a focus ring.
   const handleTapFocus = (event: GestureResponderEvent) => {
     const { w, h } = viewSizeRef.current;
     if (!w || !h) return;
@@ -323,16 +416,9 @@ export default function PetSpotterLive({
   const handleResponderMove = (event: GestureResponderEvent) => {
     const touches = event.nativeEvent.touches;
     if (touches.length >= 2) {
-      const [a, b] = touches;
-      const dist = Math.hypot(a.pageX - b.pageX, a.pageY - b.pageY);
-      const pinch = pinchRef.current;
-      if (!pinch.active) {
-        pinch.active = true;
-        pinch.baseDist = dist;
-        pinch.baseZoom = zoomRef.current;
-      } else if (pinch.baseDist > 0) {
-        applyZoom(pinch.baseZoom * (dist / pinch.baseDist));
-      }
+      // The native pinch owns the zoom; here we only remember that this
+      // touch session was multi-finger so its release can't read as a tap.
+      dragRef.current.two = true;
       return;
     }
     // Single finger: remember whether this is a real drag (swipe attempt)
@@ -350,12 +436,16 @@ export default function PetSpotterLive({
   };
 
   const handleResponderRelease = (event: GestureResponderEvent) => {
-    const wasPinch = pinchRef.current.active;
+    const wasPinch = pinchActiveSV.value || dragRef.current.two;
     const wasDrag = dragRef.current.much;
-    pinchRef.current = { active: false, baseDist: 0, baseZoom: 0 };
-    dragRef.current = { init: false, sx: 0, sy: 0, much: false };
+    dragRef.current = { init: false, sx: 0, sy: 0, much: false, two: false };
     // A pinch or a swipe never triggers tap-to-focus.
     if (!wasPinch && !wasDrag) handleTapFocus(event);
+  };
+
+  /** Lost the responder mid-gesture (system took it): clean up, no tap. */
+  const handleResponderTerminate = () => {
+    dragRef.current = { init: false, sx: 0, sy: 0, much: false, two: false };
   };
 
   // ---- Detector loading + the detection loop ------------------------------
@@ -442,7 +532,7 @@ export default function PetSpotterLive({
           busyRef.current = false;
         }
         if (!aliveRef.current) break;
-        await wait(90); // small breathing gap keeps the preview silky
+        await wait(60); // small breathing gap keeps the preview silky
       }
     })();
 
@@ -524,26 +614,30 @@ export default function PetSpotterLive({
       style={styles.full}
       onLayout={onLayout}
     >
-      {/* Tap anywhere on the preview to focus; move two fingers to zoom.
-          This is a plain responder view rather than a Pressable: the release
-          event fires for EVERY touch and its page coordinates stay accurate
-          across re-renders. */}
-      <View
-        style={StyleSheet.absoluteFill}
-        onStartShouldSetResponder={() => true}
-        onResponderMove={handleResponderMove}
-        onResponderRelease={handleResponderRelease}
-      >
-        {focused && (
-          <CameraView
-            ref={camRef}
-            style={StyleSheet.absoluteFill}
-            facing="back"
-            animateShutter={false}
-            zoom={zoom}
-          />
-        )}
-      </View>
+      {/* Tap anywhere on the preview to focus; pinch with two fingers to
+          zoom. The native pinch detector wraps the plain responder view:
+          two-finger gestures are tracked natively (UI thread) and the
+          single-finger taps keep using the responder, whose release event
+          fires for EVERY touch with accurate page coordinates. */}
+      <GestureDetector gesture={pinchGesture}>
+        <View
+          style={StyleSheet.absoluteFill}
+          onStartShouldSetResponder={() => true}
+          onResponderMove={handleResponderMove}
+          onResponderRelease={handleResponderRelease}
+          onResponderTerminate={handleResponderTerminate}
+        >
+          {focused && (
+            <CameraView
+              ref={camRef}
+              style={StyleSheet.absoluteFill}
+              facing="back"
+              animateShutter={false}
+              zoom={zoom}
+            />
+          )}
+        </View>
+      </GestureDetector>
 
       {/* The homing focus box + its riding percentage badge */}
       <Animated.View pointerEvents="none" style={[styles.focusBox, boxStyle]}>

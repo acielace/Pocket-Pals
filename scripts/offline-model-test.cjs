@@ -1,25 +1,32 @@
 /**
  * OFFLINE initialization test for the bundled Pet Spotter model.
  *
- * Mirrors petDetector.ts's rnFetch branches but with ZERO network access:
+ * Mirrors petDetector.ts's CURRENT load path with ZERO network access:
  *  - model.json    -> read straight from assets/models/ssd-mobilenetv2/
- *  - weight shards -> read from the same bundled .bin files
- *  - bytes pass through the SAME base64 round-trip the phone uses
- *    (file -> base64 -> base64ToBytes) to prove the decoder is correct
+ *  - weight shards -> read as DIRECT BYTES, the same shape the phone gets
+ *    from the native `File.bytes()` API (no base64, no JS decode loop)
+ *  - base64ToBytes is still checked separately because the JPEG detection
+ *    frames (small, from manipulateAsync) decode through it
+ *  - runtime import surface mirrors the app: tfjs-core + tfjs-converter +
+ *    an explicit CPU backend registration (the phone gets cpu+webgl from
+ *    the tfjs-react-native platform module)
  *
  * Verifies: model.json parses, shard names match the bundled files,
  * loadGraphModel succeeds offline, warm-up executeAsync works, and a real
- * JPEG of a cat is detected. This script never calls fetch().
+ * JPEG runs through the full detect() pipeline. This script never fetches.
  */
-const tf = require("/home/z/my-project/pocket-pals-app/node_modules/@tensorflow/tfjs");
+const tfcore = require("/home/z/my-project/pocket-pals-app/node_modules/@tensorflow/tfjs-core");
+const tfconv = require("/home/z/my-project/pocket-pals-app/node_modules/@tensorflow/tfjs-converter");
+require("/home/z/my-project/pocket-pals-app/node_modules/@tensorflow/tfjs-backend-cpu");
 const jpeg = require("/home/z/my-project/pocket-pals-app/node_modules/jpeg-js");
 const fs = require("node:fs");
 const { execSync } = require("node:child_process");
 const { performance } = require("node:perf_hooks");
 
 const MODEL_DIR = "/home/z/my-project/pocket-pals-app/assets/models/ssd-mobilenetv2";
+const tf = tfcore;
 
-// --- exact copy of the phone's base64ToBytes -----------------------------
+// --- exact copy of the phone's base64ToBytes (JPEG frame path) ------------
 const B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 function base64ToBytes(base64) {
   const clean = base64.replace(/[^A-Za-z0-9+/]/g, "");
@@ -55,22 +62,35 @@ async function offlineFetch(path) {
   if (!fs.existsSync(target)) {
     throw new Error(`offline test: missing bundled shard ${cachedName}`);
   }
-  // Phone path: read as base64, then decode with base64ToBytes.
-  const base64 = fs.readFileSync(target).toString("base64");
-  const bytes = base64ToBytes(base64);
+  // Phone path: native bytes via File.bytes() — read the file directly.
+  const bytes = new Uint8Array(fs.readFileSync(target));
   const onDisk = fs.statSync(target).size;
   if (bytes.length !== onDisk) {
-    throw new Error(`base64ToBytes length mismatch: ${bytes.length} vs ${onDisk}`);
+    throw new Error(`bytes length mismatch: ${bytes.length} vs ${onDisk}`);
   }
   return {
     ok: true,
     status: 200,
     json: async () => ({}),
-    arrayBuffer: async () => bytes.buffer,
+    arrayBuffer: async () =>
+      bytes.byteLength === bytes.buffer.byteLength
+        ? bytes.buffer
+        : bytes.slice().buffer,
   };
 }
 
 async function main() {
+  // 0. base64ToBytes still decodes correctly for the JPEG frame path
+  //    (compared against Node's own decoder on a few sizes).
+  for (const n of [0, 1, 2, 3, 31, 999, 4097]) {
+    const buf = Buffer.alloc(n, (n * 7 + 3) % 256);
+    const decoded = base64ToBytes(buf.toString("base64"));
+    if (Buffer.compare(Buffer.from(decoded), buf) !== 0) {
+      throw new Error(`base64ToBytes mismatch at ${n} bytes`);
+    }
+  }
+  console.log("base64ToBytes (JPEG frame path): correct vs Node decoder on 7 sizes");
+
   // 1. Structural check of the bundled manifest (tfjs format:
   //    weightsManifest = [{ paths: [...], weights: [...] }]).
   const manifest = JSON.parse(fs.readFileSync(`${MODEL_DIR}/model.json`, "utf8"));
@@ -83,7 +103,7 @@ async function main() {
   if (missing.length) throw new Error(`shards referenced by model.json but not bundled: ${missing.join(", ")}`);
   console.log(`all ${new Set(referenced).size} referenced shards are bundled`);
 
-  // 2. tf.ready (CPU in Node — the phone picks GPU first, CPU fallback).
+  // 2. tf.ready (CPU in Node — the phone picks rn-webgl first, CPU fallback).
   let t0 = performance.now();
   await tf.ready();
   console.log(`tf.ready() -> backend "${tf.getBackend()}" in ${(performance.now() - t0).toFixed(0)}ms`);
@@ -91,7 +111,7 @@ async function main() {
   // 3. Load the model with the offline-only fetch (no network anywhere).
   const { ObjectDetection } = require("/home/z/my-project/pocket-pals-app/node_modules/@tensorflow-models/coco-ssd");
   t0 = performance.now();
-  const model = await tf.loadGraphModel("file:///bundled/model.json", { fetchFunc: offlineFetch });
+  const model = await tfconv.loadGraphModel("file:///bundled/model.json", { fetchFunc: offlineFetch });
   console.log(`offline loadGraphModel OK in ${(performance.now() - t0).toFixed(0)}ms (fetch calls: ${fetchCalls})`);
 
   // 4. Warm-up exactly like petDetector.ts (int32 pixels).
