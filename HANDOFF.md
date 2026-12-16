@@ -2,11 +2,11 @@
 
 ## 1. Current Goal
 
-- Performance round COMPLETE in the sandbox (3 issues: warm-up lag, dead pinch-to-zoom, delayed box tracking) and verified statically (tsc, lint, Metro bundle, offline model test, math self-tests). Awaiting on-device (Expo Go) confirmation. Changes are NOT yet pushed to GitHub (push not requested this round).
+- Performance round PUSHED to GitHub: commit `73fd5e1` on `main` (3 fixes: warm-up lag, dead pinch-to-zoom, delayed box tracking; verified statically: tsc, lint, Metro bundle, offline model test, math self-tests). Awaiting on-device (Expo Go) confirmation.
 
 ## 2. Working State
 
-- Published to GitHub: `acielace/Pocket-Pals`, branch `main`, head `ccefc1d` (previous corrections round). This session's edits (petDetector.ts, PetSpotterLive.tsx, scripts/offline-model-test.cjs, scripts/zoom-tracking-math-test.cjs new, HANDOFF/AGENTS) are NOT yet pushed.
+- Published to GitHub: `acielace/Pocket-Pals`, branch `main`, head `73fd5e1` = this performance round (petDetector.ts, PetSpotterLive.tsx, _layout.tsx comment, scripts/offline-model-test.cjs, scripts/zoom-tracking-math-test.cjs new, HANDOFF/AGENTS). Push helper (sandbox-side, not in repo): `scripts/push-to-github.sh` — worktree at remote head, root-layout paths, one-shot credential helper, never force-push.
 - REPO LAYOUT GOTCHA: remote main has the APP AT THE REPO ROOT; sandbox nests it under `pocket-pals-app/`. Push procedure: `git fetch <url> main`, `git worktree add --detach /tmp/pp-push FETCH_HEAD`, copy corrected `pocket-pals-app/*` files to root-layout paths, commit, `git push <url> HEAD:main`, remove worktree. Never force-push. PAT inline in push URL only.
 - `src/lib/petDetector.ts` (EDITED — warm-up fix):
   - `whenThreadIsIdle()` gates the start (RN `requestIdleCallback` + 2.25s safety timeout): warm-up begins only once the JS thread is idle after launch. NOTE: `InteractionManager` was REMOVED from react-native core in RN 0.88 (throws in DEV) — tsc caught this; never use it.
@@ -39,4 +39,4 @@
 ## 4. Immediate Next Step
 
 - Device test in Expo Go (`npm install`, `npx expo start`): app stays responsive while the spotter warms up (switch tabs freely, no freezes); camera opens with the box gliding to pets continuously (no multi-second lag, no jumps); two-finger pinch zooms the real camera preview smoothly in/out from the very first pinch with the "Zoom N%" chip, no slider, and never drops a focus ring; tap-to-focus, shutter, confirm flow unchanged. If the pinch feels too fast/slow, tune the 0.5 gain in `.onUpdate` (PetSpotterLive) — single constant.
-- After device confirmation: push per the §2 procedure (files at root-layout paths), then proceed to Step 4 (timestamp + GPS in `src/app/add.tsx`).
+- After device confirmation: proceed to Step 4 (timestamp + GPS in `src/app/add.tsx`). This round is already pushed (`73fd5e1`); future pushes use `scripts/push-to-github.sh`.
