@@ -455,8 +455,11 @@ export default function PetSpotterLive({
 
     (async () => {
       // loadPetDetector() is an app-wide singleton: the root layout
-      // pre-warmed it at startup, so this resolves immediately unless the
-      // warm-up is still running on a very first launch.
+      // pre-warms the MODEL at startup (idle-gated, yielding — no
+      // inference), so this resolves immediately unless that load is
+      // still running on a very first launch. The one-time inference
+      // warm-up runs on the first detect() below, where its cost hides
+      // behind the live preview.
       const detector = await loadPetDetector();
       if (!aliveRef.current) return;
       detectorRef.current = detector;

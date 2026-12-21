@@ -28,12 +28,17 @@
  *    every launch. (Only the small JPEG detection frames still use a base64
  *    decode, where the payload is a few dozen kilobytes.)
  *
- * 4. THE WHOLE LOAD IS COOPERATIVE. All JavaScript runs on one thread, so a
- *    warm-up that hogged it made tab switching stutter. Instead the load
- *    starts only after the launch animations have settled
- *    (InteractionManager), and every expensive phase — the library imports,
- *    backend setup, model load, warm-up inference — is separated by small
- *    yields to the UI. Navigation and rendering stay responsive throughout.
+ * 4. THE WHOLE LOAD IS COOPERATIVE — AND THE ONE UNSPLITTABLE STEP IS
+ *    MOVED OUT OF THE LAUNCH PATH. All JavaScript runs on one thread, so
+ *    the load starts only after the thread has gone idle
+ *    (requestIdleCallback), yields to the UI between every phase, and
+ *    evaluates the multi-megabyte model.json lazily (a static import made
+ *    the launch itself parse megabytes before the first frame). The first
+ *    inference is a second-plus-long single task that cannot be split, so
+ *    it no longer runs at startup at all: it primes on the first real
+ *    detection inside the camera, where its cost hides behind the live
+ *    native preview and the animated focus box. DEV phase timings are
+ *    logged as "[spotter] ..." for device diagnosis.
  *
  * 5. JPEG pixels are decoded with the pure-JS jpeg-js decoder (no native
  *    code needed inside Expo Go).
@@ -51,8 +56,10 @@ import * as FileSystem from "expo-file-system/legacy";
 
 import type * as tfTypes from "@tensorflow/tfjs-core";
 
-/** Bundled model definition — Metro inlines the JSON at build time. */
-import bundledModelJson from "../../assets/models/ssd-mobilenetv2/model.json";
+/** Bundled model definition — Metro inlines the JSON as its own module;
+ *    it is dynamically imported inside the warm-up so the multi-megabyte
+ *    evaluation never happens while the app is launching. */
+let bundledModelJson: unknown = null;
 
 /** Where the offline cache copy lives (survives restarts). */
 const MODEL_DIR = `${FileSystem.documentDirectory ?? FileSystem.cacheDirectory ?? ""}spotter-model/`;
@@ -97,6 +104,10 @@ export interface PetDetector {
 /** One load attempt for the whole app — the result is remembered, so the
     model initializes exactly once and is reused by every camera open. */
 let detectorPromise: Promise<PetDetector | null> | null = null;
+
+/** True once the one-time GPU warm-up inference has run (on the first
+ *    real detection, inside the camera). */
+let primed = false;
 
 /** Short human-readable reason for the last failed load (for the camera UI). */
 let spotterError = "";
@@ -147,11 +158,20 @@ function whenThreadIsIdle(timeoutMs = 2000): Promise<void> {
 }
 
 async function loadDetector(): Promise<PetDetector | null> {
+  // DEV-only phase timings: the next device run shows exactly which
+  // phase eats the time (Metro console / adb logcat), so any remaining
+  // stutter can be attributed to a single named step.
+  const t0 = Date.now();
+  const mark = (phase: string) => {
+    if (__DEV__) console.log(`[spotter] ${phase} at +${Date.now() - t0}ms`);
+  };
+
   try {
     // Never fight the launch itself: wait for the thread to go idle (the
     // first render and navigation have settled) before spending real time.
     await whenThreadIsIdle();
     await yieldToUI();
+    mark("idle gate passed");
 
     // Registers the GPU backend. If this package or expo-gl fails on a
     // particular phone, we register the plain CPU backend below — slower
@@ -174,6 +194,7 @@ async function loadDetector(): Promise<PetDetector | null> {
       }
     }
     await yieldToUI();
+    mark("backends registered");
 
     // Import exactly the pieces we need — core + converter. The old full
     // "@tensorflow/tfjs" entry point additionally parsed the layers, data
@@ -185,37 +206,59 @@ async function loadDetector(): Promise<PetDetector | null> {
     const jpeg = await import("jpeg-js");
     const { ObjectDetection } = await import("@tensorflow-models/coco-ssd");
     await yieldToUI();
+    mark("libraries evaluated");
 
     await tf.ready(); // picks the fastest backend this phone offers
     const slow = tf.getBackend() === "cpu";
     await yieldToUI();
+    mark(`tf.ready backend=${tf.getBackend()}`);
+
+    // Deferred NOW (not at import time): evaluating the inlined model.json
+    // is a multi-megabyte module load; doing that during launch used to
+    // stall the first frames before the idle gate could even run.
+    const jsonModule = await import(
+      "../../assets/models/ssd-mobilenetv2/model.json"
+    );
+    bundledModelJson =
+      (jsonModule as { default?: unknown }).default ?? jsonModule;
+    await yieldToUI();
+    mark("model.json evaluated");
 
     const detector = new ObjectDetection("lite_mobilenet_v2") as any;
     const model = await tfconv.loadGraphModel(MODEL_URL, {
       fetchFunc: rnFetch as any,
     });
     await yieldToUI();
-
-    // Warm-up run (what the library's own load() would do) so the first
-    // real detection is not slow. The model expects int32 pixels — a float
-    // tensor here makes execute() reject, which once kept the spotter
-    // permanently "offline".
-    try {
-      const zero = tf.zeros([1, 300, 300, 3], "int32");
-      const warm = (await model.executeAsync(zero)) as tfTypes.Tensor[];
-      await Promise.all(warm.map((t) => t.data()));
-      warm.forEach((t) => t.dispose());
-      zero.dispose();
-    } catch (warmError) {
-      // Warm-up is an optimization only — real detections still work.
-      console.warn("Spotter warm-up skipped:", warmError);
-    }
+    mark("loadGraphModel done");
 
     detector.model = model;
 
     return {
       slow,
       async detect(base64Jpeg, photoWidth, photoHeight) {
+        // One-time warm-up on the FIRST real detection (inside the camera):
+        // a second-plus single inference task cannot be split, so it runs
+        // where its freeze is invisible — behind the live native preview.
+        // The model expects int32 pixels — a float tensor here makes
+        // execute() reject, which once kept the spotter permanently
+        // "offline".
+        if (!primed) {
+          primed = true;
+          const tWarm = Date.now();
+          try {
+            const zero = tf.zeros([1, 300, 300, 3], "int32");
+            const warm = (await model.executeAsync(zero)) as tfTypes.Tensor[];
+            await Promise.all(warm.map((t) => t.data()));
+            warm.forEach((t) => t.dispose());
+            zero.dispose();
+            if (__DEV__) {
+              console.log(`[spotter] warm-up inference +${Date.now() - tWarm}ms`);
+            }
+          } catch (warmError) {
+            // Warm-up is an optimization only — real detections still work.
+            console.warn("Spotter warm-up skipped:", warmError);
+          }
+        }
         const image = decodeJpeg(tf, jpeg, base64Jpeg);
         try {
           const raw = (await detector.detect(image, 5, 0.45)) as {
