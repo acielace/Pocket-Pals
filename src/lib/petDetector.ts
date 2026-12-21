@@ -33,12 +33,12 @@
  *    the load starts only after the thread has gone idle
  *    (requestIdleCallback), yields to the UI between every phase, and
  *    evaluates the multi-megabyte model.json lazily (a static import made
- *    the launch itself parse megabytes before the first frame). The first
- *    inference is a second-plus-long single task that cannot be split, so
- *    it no longer runs at startup at all: it primes on the first real
- *    detection inside the camera, where its cost hides behind the live
- *    native preview and the animated focus box. DEV phase timings are
- *    logged as "[spotter] ..." for device diagnosis.
+ *    the launch itself parse megabytes before the first frame). The GPU
+ *    shader compilation (a ~2.5s one-time task that cannot be split)
+ *    happens on the FIRST REAL detection inside the camera, where its
+ *    cost hides behind the live native preview — there is no separate
+ *    warm-up pass. DEV timings are logged as "[spotter] ..." for device
+ *    diagnosis.
  *
  * 5. JPEG pixels are decoded with the pure-JS jpeg-js decoder (no native
  *    code needed inside Expo Go).
@@ -105,9 +105,9 @@ export interface PetDetector {
     model initializes exactly once and is reused by every camera open. */
 let detectorPromise: Promise<PetDetector | null> | null = null;
 
-/** True once the one-time GPU warm-up inference has run (on the first
- *    real detection, inside the camera). */
-let primed = false;
+/** How many real detections have run — drives the DEV timing logs for the
+ *    first few (cold) and every 25th (steady-state) detection. */
+let detectCount = 0;
 
 /** Short human-readable reason for the last failed load (for the camera UI). */
 let spotterError = "";
@@ -236,29 +236,13 @@ async function loadDetector(): Promise<PetDetector | null> {
     return {
       slow,
       async detect(base64Jpeg, photoWidth, photoHeight) {
-        // One-time warm-up on the FIRST real detection (inside the camera):
-        // a second-plus single inference task cannot be split, so it runs
-        // where its freeze is invisible — behind the live native preview.
-        // The model expects int32 pixels — a float tensor here makes
-        // execute() reject, which once kept the spotter permanently
-        // "offline".
-        if (!primed) {
-          primed = true;
-          const tWarm = Date.now();
-          try {
-            const zero = tf.zeros([1, 300, 300, 3], "int32");
-            const warm = (await model.executeAsync(zero)) as tfTypes.Tensor[];
-            await Promise.all(warm.map((t) => t.data()));
-            warm.forEach((t) => t.dispose());
-            zero.dispose();
-            if (__DEV__) {
-              console.log(`[spotter] warm-up inference +${Date.now() - tWarm}ms`);
-            }
-          } catch (warmError) {
-            // Warm-up is an optimization only — real detections still work.
-            console.warn("Spotter warm-up skipped:", warmError);
-          }
-        }
+        // NOTE: there is NO separate zero-input warm-up pass. The very
+        // first real detection below compiles the GPU shaders (a ~2.5s
+        // one-time cost on the JS thread) — that IS the warm-up. A
+        // dedicated zero-tensor run only duplicated a full inference on
+        // top of it, delaying the first box without saving anything.
+        const tD = Date.now();
+        const n = ++detectCount;
         const image = decodeJpeg(tf, jpeg, base64Jpeg);
         try {
           const raw = (await detector.detect(image, 5, 0.45)) as {
@@ -266,6 +250,9 @@ async function loadDetector(): Promise<PetDetector | null> {
             class: string;
             score: number;
           }[];
+          if (__DEV__ && (n <= 3 || n % 25 === 0)) {
+            console.log(`[spotter] detect#${n} in ${Date.now() - tD}ms`);
+          }
           const pets = raw.filter((d) => d.class === "cat" || d.class === "dog");
           if (pets.length === 0) return null;
           const best = pets.reduce((a, b) => (a.score >= b.score ? a : b));

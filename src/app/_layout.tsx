@@ -17,10 +17,10 @@ export default function RootLayout() {
   // for the JS thread to go idle, defers the multi-megabyte model.json
   // evaluation until it runs, and yields between every heavy phase — so
   // launching, rendering and tab switching stay smooth while it runs. The
-  // first inference happens inside the capture screen on its first
-  // detection cycle, where its cost hides behind the live native preview.
-  // The camera itself mounts exclusively inside the capture screen and is
-  // released when it closes.
+  // GPU shader compilation happens on the capture screen's FIRST detection
+  // cycle, where its cost hides behind the live native preview. The camera
+  // itself mounts exclusively inside the capture screen and is released
+  // when it closes.
   useEffect(() => {
     warmPetDetector();
   }, []);
