@@ -211,6 +211,62 @@ export async function createEntry(entry: Entry): Promise<void> {
   await db.runAsync(INSERT_SQL, toRowParams(entry));
 }
 
+/** A raw SELECT * row — `deleted` and the snake_case columns come back as-is. */
+interface EntryRow {
+  id: string;
+  species: string;
+  photo_uri: string;
+  taken_at: string;
+  latitude: number | null;
+  longitude: number | null;
+  accuracy_m: number | null;
+  note: string | null;
+  created_at: string;
+  updated_at: string;
+  deleted: number;
+  synced_at: string | null;
+}
+
+function rowToEntry(r: EntryRow): Entry {
+  return {
+    id: r.id,
+    species: r.species === "dog" ? "dog" : "cat",
+    photoUri: r.photo_uri,
+    takenAt: r.taken_at,
+    latitude: r.latitude,
+    longitude: r.longitude,
+    accuracyM: r.accuracy_m,
+    note: r.note,
+    createdAt: r.created_at,
+    updatedAt: r.updated_at,
+    deleted: r.deleted === 1,
+    syncedAt: r.synced_at,
+  };
+}
+
+/** Every live (non-deleted) encounter, newest first — the Collection gallery. */
+export async function listEntries(): Promise<Entry[]> {
+  const db = await getDb();
+  const rows = await db.getAllAsync<EntryRow>(
+    "SELECT * FROM entries WHERE deleted = 0 ORDER BY taken_at DESC, created_at DESC"
+  );
+  return rows.map(rowToEntry);
+}
+
+/**
+ * Soft-delete one encounter: the row STAYS in the table (hidden by
+ * `deleted = 1`) so the future sync engine can propagate the removal —
+ * rows are never hard-DELETEd from this app. Hiding the photo file is the
+ * caller's job: photoStore.deletePhoto skips the bundled seed photos.
+ */
+export async function softDeleteEntry(id: string): Promise<void> {
+  const db = await getDb();
+  await db.runAsync(
+    "UPDATE entries SET deleted = 1, updated_at = $now WHERE id = $id",
+    { $id: id, $now: new Date().toISOString() }
+  );
+}
+
 /**
  * A globally unique id made on this phone — no server involved.
  * Step 3 uses this for every photo you take; when accounts arrive later,

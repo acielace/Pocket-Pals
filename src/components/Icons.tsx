@@ -165,3 +165,23 @@ export function SoundOffIcon({ size = 24, color = "#FFFFFF" }: IconProps) {
     </Svg>
   );
 }
+
+export function TrashIcon({ size = 24, color = colors.foreground }: IconProps) {
+  return (
+    <Svg width={size} height={size} viewBox="0 0 24 24" fill="none">
+      <Path
+        d="M4.5 6.5h15M9.5 6.5V4.9c0-.8.6-1.4 1.4-1.4h2.2c.8 0 1.4.6 1.4 1.4v1.6M6.6 6.5l.8 12.2c.1 1 .9 1.8 2 1.8h5.2c1.1 0 1.9-.8 2-1.8l.8-12.2"
+        stroke={color}
+        strokeWidth={1.8}
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+      <Path
+        d="M10 10.6v5.8M14 10.6v5.8"
+        stroke={color}
+        strokeWidth={1.8}
+        strokeLinecap="round"
+      />
+    </Svg>
+  );
+}
