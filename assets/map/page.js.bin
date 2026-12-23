@@ -1,0 +1,223 @@
+/* Pocket Pals map page glue — runs INSIDE the WebView, after Leaflet.
+ * Embedded by src/lib/mapPage.ts; window.__PP_DATA__ is injected as a JSON
+ * string by a <script> tag placed BEFORE this file. RN talks to this page
+ * through window.__ppSetData / __ppFitAll / __ppSelect / __ppDeselect
+ * (injectJavaScript) and the page talks back via ReactNativeWebView
+ * .postMessage. No user text ever enters this page — only ids, numbers,
+ * species names and base64 images — so there is no injection surface.
+ * Plain ES5 string concatenation only (this file is served verbatim). */
+(function () {
+  "use strict";
+
+  var DATA = null;
+  try {
+    DATA = JSON.parse(window.__PP_DATA__ || '{"markers":[],"user":null}');
+  } catch (e) {
+    DATA = { markers: [], user: null };
+  }
+
+  var map = null;
+  var pinLayer = null;
+  var userLayer = null;
+  var selectedId = null;
+  var byId = {};
+  var tilesOk = false;
+  var tileErrors = 0;
+
+  function post(msg) {
+    if (window.ReactNativeWebView) {
+      window.ReactNativeWebView.postMessage(JSON.stringify(msg));
+    }
+  }
+
+  function speciesClass(s) {
+    return s === "dog" ? "pp-dog" : "pp-cat";
+  }
+
+  /* The fallback pin: the same paw glyph the app uses (Icons.tsx PawIcon). */
+  var PAW_SVG =
+    '<svg class="pp-paw" viewBox="0 0 24 24"><g fill="#FFFFFF">' +
+    '<ellipse cx="7.4" cy="7.9" rx="2.05" ry="2.6"/>' +
+    '<ellipse cx="16.6" cy="7.9" rx="2.05" ry="2.6"/>' +
+    '<ellipse cx="4.4" cy="12" rx="1.85" ry="2.35"/>' +
+    '<ellipse cx="19.6" cy="12" rx="1.85" ry="2.35"/>' +
+    '<path d="M12 10.3c-3.2 0-5.9 2.7-5.9 5.6 0 2.3 1.7 3.8 3.8 3.8 1 0 1.4-.3 2.1-.3s1.1.3 2.1.3c2.1 0 3.8-1.5 3.8-3.8 0-2.9-2.7-5.6-5.9-5.6z"/>' +
+    "</g></svg>";
+
+  function pinHtml(m) {
+    var cls = speciesClass(m.species);
+    if (m.img) {
+      return (
+        '<div class="pp-pin ' + cls + '" data-id="' + m.id + '">' +
+        '<img class="pp-photo" src="' + m.img + '" alt="" />' +
+        "</div>"
+      );
+    }
+    return (
+      '<div class="pp-pin pp-nophoto ' + cls + '" data-id="' + m.id + '">' +
+      PAW_SVG +
+      "</div>"
+    );
+  }
+
+  function buildPins() {
+    if (!map) return;
+    if (pinLayer) map.removeLayer(pinLayer);
+    pinLayer = L.layerGroup().addTo(map);
+    byId = {};
+    selectedId = null;
+    for (var i = 0; i < DATA.markers.length; i++) {
+      var m = DATA.markers[i];
+      var lat = Number(m.lat);
+      var lng = Number(m.lng);
+      if (!isFinite(lat) || !isFinite(lng)) continue;
+      var marker = L.marker([lat, lng], {
+        icon: L.divIcon({
+          className: "pp-pin-wrap",
+          html: pinHtml(m),
+          iconSize: [48, 48],
+          iconAnchor: [24, 24]
+        }),
+        keyboard: false,
+        riseOnHover: true
+      });
+      byId[m.id] = marker;
+      marker.on("click", (function (id) {
+        return function () {
+          selectPin(id);
+          post({ type: "tap", id: id });
+        };
+      })(m.id));
+      pinLayer.addLayer(marker);
+    }
+  }
+
+  function selectPin(id) {
+    var prev = document.querySelector(".pp-pin.pp-selected");
+    if (prev) prev.classList.remove("pp-selected");
+    if (byId[selectedId]) byId[selectedId].setZIndexOffset(0);
+    selectedId = null;
+    if (byId[id]) {
+      selectedId = id;
+      byId[id].setZIndexOffset(1000);
+    }
+    var el = document.querySelector('.pp-pin[data-id="' + id + '"]');
+    if (el) el.classList.add("pp-selected");
+  }
+
+  window.__ppSelect = function (id) { selectPin(id); };
+  window.__ppDeselect = function () { selectPin("__none__"); };
+
+  window.__ppFitAll = function () {
+    if (!map) return;
+    var pts = [];
+    for (var i = 0; i < DATA.markers.length; i++) {
+      var m = DATA.markers[i];
+      var lat = Number(m.lat);
+      var lng = Number(m.lng);
+      if (isFinite(lat) && isFinite(lng)) pts.push([lat, lng]);
+    }
+    if (pts.length === 0) {
+      map.setView([25.033, 121.5654], 12);
+    } else if (pts.length === 1) {
+      map.setView(pts[0], 16);
+    } else {
+      map.fitBounds(L.latLngBounds(pts).pad(0.28));
+    }
+  };
+
+  /* RN pushes a fresh payload (a JSON STRING) whenever the collection or
+   * the user fix changes — no WebView remount, the view/zoom survives. */
+  window.__ppSetData = function (json) {
+    try {
+      DATA = JSON.parse(json);
+    } catch (e) {
+      return;
+    }
+    buildPins();
+    drawUser();
+    window.__ppFitAll();
+  };
+
+  function drawUser() {
+    if (!map) return;
+    if (userLayer) {
+      map.removeLayer(userLayer);
+      userLayer = null;
+    }
+    var u = DATA.user;
+    if (!u || !isFinite(Number(u.lat)) || !isFinite(Number(u.lng))) return;
+    userLayer = L.layerGroup().addTo(map);
+    if (u.accM && Number(u.accM) > 0) {
+      L.circle([Number(u.lat), Number(u.lng)], {
+        radius: Number(u.accM),
+        color: "#3E86C7",
+        weight: 1,
+        opacity: 0.5,
+        fillColor: "#3E86C7",
+        fillOpacity: 0.08
+      }).addTo(userLayer);
+    }
+    L.circleMarker([Number(u.lat), Number(u.lng)], {
+      radius: 7,
+      color: "#FFFFFF",
+      weight: 2.5,
+      fillColor: "#3E86C7",
+      fillOpacity: 1
+    }).addTo(userLayer);
+  }
+
+  function boot() {
+    map = L.map("map", {
+      zoomControl: false,
+      attributionControl: false,
+      scrollWheelZoom: true,
+      touchZoom: true,
+      inertia: true,
+      fadeAnimation: true
+    });
+
+    L.control.zoom({ position: "bottomleft" }).addTo(map);
+    var attrib = L.control.attribution({ position: "bottomleft", prefix: false });
+    attrib.addAttribution(
+      '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
+    );
+    attrib.addTo(map);
+
+    var tiles = L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
+      maxZoom: 19
+    });
+    tiles.on("tileload", function () {
+      if (!tilesOk) {
+        tilesOk = true;
+        post({ type: "tiles", state: "ok" });
+      }
+    });
+    tiles.on("tileerror", function () {
+      tileErrors++;
+      if (tileErrors === 1 || tileErrors === 6) {
+        post({ type: "tiles", state: "error" });
+      }
+    });
+    tiles.addTo(map);
+
+    map.on("click", function () {
+      post({ type: "maptap" });
+    });
+
+    buildPins();
+    drawUser();
+    map.whenReady(function () {
+      setTimeout(function () {
+        window.__ppFitAll();
+      }, 60);
+    });
+    post({ type: "ready" });
+  }
+
+  if (document.readyState === "complete" || document.readyState === "interactive") {
+    boot();
+  } else {
+    document.addEventListener("DOMContentLoaded", boot);
+  }
+})();

@@ -47,6 +47,7 @@ export default function RootLayout() {
           options={{ contentStyle: { backgroundColor: CAMERA_DARK } }}
         />
         <Stack.Screen name="stats" />
+        <Stack.Screen name="map" />
       </Stack>
       {/*
         ONE nav bar for the whole app, rendered above the navigator. Because

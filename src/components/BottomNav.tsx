@@ -84,7 +84,12 @@ export default function BottomNav() {
    * measurement and on every route change — always safe to call twice.
    */
   const placeLine = () => {
-    if (!activeTab) return; // on the camera: the whole bar is hidden anyway
+    if (!activeTab) {
+      // Non-tab screens (the camera hides the whole bar; /map shows it but
+      // owns no slot) must not keep a stale underline — fade it out instead.
+      lineOpacity.value = withTiming(0, { duration: 120 });
+      return;
+    }
     const target = centerFor(activeTab);
     if (target === null) return; // not measured yet — onLayout calls us again
 

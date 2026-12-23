@@ -9,13 +9,14 @@ import {
   View,
   useWindowDimensions,
 } from "react-native";
-import { useFocusEffect } from "expo-router";
+import { router, useFocusEffect } from "expo-router";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import {
   CatIcon,
   CloseIcon,
   DogIcon,
+  MapPinIcon,
   PawIcon,
   TrashIcon,
 } from "@/components/Icons";
@@ -201,18 +202,29 @@ export default function CollectionScreen() {
           <View style={styles.logoBox}>
             <PawIcon size={26} color={colors.accent} />
           </View>
-          <View>
+          <View style={styles.headerMain}>
             <Text style={styles.title}>Pocket Pals</Text>
             <Text style={styles.subtitle}>
               Your real-life cat &amp; dog collection
             </Text>
           </View>
+          <Pressable
+            style={({ pressed }) => [
+              styles.mapBtn,
+              pressed && { opacity: 0.7 },
+            ]}
+            onPress={() => router.push("/map")}
+            accessibilityLabel="Open the pet map"
+          >
+            <MapPinIcon size={15} color={colors.accentDeep} />
+            <Text style={styles.mapBtnText}>Pet Map</Text>
+          </Pressable>
         </View>
 
         <View style={styles.chip}>
           <View style={styles.chipDot} />
           <Text style={styles.chipText}>
-            Milestone 1 · Step 5 of 7 — your collection lives on this phone
+            Milestone 2 · your pals, pinned where you met them
           </Text>
         </View>
 
@@ -516,6 +528,23 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     gap: 14,
+  },
+  headerMain: {
+    flex: 1,
+  },
+  mapBtn: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    borderRadius: 999,
+    backgroundColor: colors.accentSoft,
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+  },
+  mapBtnText: {
+    fontSize: 13,
+    fontWeight: "800",
+    color: colors.accentDeep,
   },
   logoBox: {
     width: 48,

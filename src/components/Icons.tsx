@@ -166,6 +166,35 @@ export function SoundOffIcon({ size = 24, color = "#FFFFFF" }: IconProps) {
   );
 }
 
+export function MapPinIcon({ size = 24, color = colors.foreground }: IconProps) {
+  return (
+    <Svg width={size} height={size} viewBox="0 0 24 24" fill="none">
+      <Path
+        d="M12 21.2c-4-3.6-6.8-7-6.8-10.6a6.8 6.8 0 0 1 13.6 0c0 3.6-2.8 7-6.8 10.6z"
+        stroke={color}
+        strokeWidth={1.8}
+        strokeLinejoin="round"
+      />
+      <Circle cx={12} cy={10.4} r={2.5} stroke={color} strokeWidth={1.8} />
+    </Svg>
+  );
+}
+
+export function ArrowLeftIcon({ size = 24, color = colors.foreground }: IconProps) {
+  return (
+    <Svg width={size} height={size} viewBox="0 0 24 24" fill="none">
+      <Path d="M19 12H5.6" stroke={color} strokeWidth={2.2} strokeLinecap="round" />
+      <Path
+        d="M11.4 5.6L5 12l6.4 6.4"
+        stroke={color}
+        strokeWidth={2.2}
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </Svg>
+  );
+}
+
 export function TrashIcon({ size = 24, color = colors.foreground }: IconProps) {
   return (
     <Svg width={size} height={size} viewBox="0 0 24 24" fill="none">
