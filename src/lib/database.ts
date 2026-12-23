@@ -268,6 +268,39 @@ export async function softDeleteEntry(id: string): Promise<void> {
 }
 
 /**
+ * Edit one entry's species and/or note (Step 6 — the only user-editable
+ * fields; photo, time and place are captured facts and never change).
+ * The SET clause is built from whichever fields the caller passes, so an
+ * emptied note really saves as NULL (a COALESCE would keep the old one).
+ * `updated_at` is always refreshed so the future sync engine sees the edit.
+ * Values are bound parameters — only fixed column names are interpolated.
+ */
+export async function updateEntry(
+  id: string,
+  patch: { species?: Species; note?: string | null }
+): Promise<void> {
+  const db = await getDb();
+  const sets: string[] = [];
+  const params: Record<string, string | null> = {
+    $id: id,
+    $updatedAt: new Date().toISOString(),
+  };
+  if (patch.species !== undefined) {
+    sets.push("species = $species");
+    params.$species = patch.species;
+  }
+  if (patch.note !== undefined) {
+    sets.push("note = $note");
+    params.$note = patch.note;
+  }
+  sets.push("updated_at = $updatedAt");
+  await db.runAsync(
+    `UPDATE entries SET ${sets.join(", ")} WHERE id = $id`,
+    params
+  );
+}
+
+/**
  * A globally unique id made on this phone — no server involved.
  * Step 3 uses this for every photo you take; when accounts arrive later,
  * these ids let entries upload and merge without clashing.

@@ -5,6 +5,7 @@ import {
   ScrollView,
   StyleSheet,
   Text,
+  TextInput,
   View,
   useWindowDimensions,
 } from "react-native";
@@ -18,7 +19,13 @@ import {
   PawIcon,
   TrashIcon,
 } from "@/components/Icons";
-import { listEntries, softDeleteEntry, type Entry } from "@/lib/database";
+import {
+  listEntries,
+  softDeleteEntry,
+  updateEntry,
+  type Entry,
+  type Species,
+} from "@/lib/database";
 import { deletePhoto } from "@/lib/photoStore";
 import { resolvePhotoSource } from "@/lib/seedPhotos";
 import { colors } from "@/theme";
@@ -31,8 +38,10 @@ import { colors } from "@/theme";
  *
  * No camera lives here — Pet Spotter only runs inside the capture screen
  * (the orange + button in the nav bar). Tapping a card opens the detail
- * view: full photo, the exact time and place it was saved, and a two-step
- * delete (Step 5) so test captures can be cleaned up.
+ * view: full photo, the exact time and place it was saved, a two-step
+ * delete (Step 5) so test captures can be cleaned up, and an edit mode
+ * (Step 6) for the two user-editable facts: which species it was and the
+ * optional note. Photo, time and place are captured facts and never change.
  */
 
 const MONTHS = [
@@ -83,6 +92,10 @@ export default function CollectionScreen() {
   const [detail, setDetail] = useState<Entry | null>(null);
   const [confirming, setConfirming] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const [editing, setEditing] = useState(false);
+  const [editSpecies, setEditSpecies] = useState<Species>("cat");
+  const [editNote, setEditNote] = useState("");
+  const [saving, setSaving] = useState(false);
 
   // Reload every time the tab gains focus: saving a pal on the capture
   // screen and coming back must show it immediately.
@@ -98,22 +111,57 @@ export default function CollectionScreen() {
         });
       return () => {
         alive = false;
-        // Leaving the tab also closes the detail sheet so nothing stale
-        // re-appears when the user comes back.
+        // Leaving the tab also closes the detail sheet (and any in-progress
+        // edit) so nothing stale re-appears when the user comes back.
         setDetail(null);
         setConfirming(false);
+        setEditing(false);
       };
     }, [])
   );
 
   const openDetail = (entry: Entry) => {
     setConfirming(false);
+    setEditing(false);
     setDetail(entry);
   };
 
   const closeDetail = () => {
     setDetail(null);
     setConfirming(false);
+    setEditing(false);
+  };
+
+  // ---- Step 6: edit the two user-editable facts ---------------------------
+  const startEdit = () => {
+    if (!detail) return;
+    setEditSpecies(detail.species);
+    setEditNote(detail.note ?? "");
+    setEditing(true);
+  };
+
+  const handleSaveEdit = async () => {
+    if (!detail || saving) return;
+    setSaving(true);
+    try {
+      const trimmed = editNote.trim();
+      const note = trimmed === "" ? null : trimmed;
+      await updateEntry(detail.id, { species: editSpecies, note });
+      const updated: Entry = {
+        ...detail,
+        species: editSpecies,
+        note,
+        updatedAt: new Date().toISOString(),
+      };
+      // Refresh both the grid (badge colours) and the open snapshot.
+      setEntries((prev) =>
+        prev ? prev.map((e) => (e.id === updated.id ? updated : e)) : prev
+      );
+      setDetail(updated);
+      setEditing(false);
+    } finally {
+      setSaving(false);
+    }
   };
 
   // Two-step delete: first tap arms the confirm row, second tap (on the
@@ -250,36 +298,86 @@ export default function CollectionScreen() {
               </Pressable>
 
               <View style={styles.detailBody}>
-                <View
-                  style={[
-                    styles.detailSpeciesPill,
-                    {
-                      backgroundColor:
-                        detail.species === "cat"
-                          ? colors.tealSoft
-                          : colors.accentSoft,
-                    },
-                  ]}
-                >
-                  {detail.species === "cat" ? (
-                    <CatIcon size={16} color={colors.teal} />
-                  ) : (
-                    <DogIcon size={16} color={colors.accentDeep} />
-                  )}
-                  <Text
+                {editing ? (
+                  <View>
+                    <Text style={styles.editLabel}>Which was it?</Text>
+                    <View style={styles.speciesChoiceRow}>
+                      <Pressable
+                        onPress={() => setEditSpecies("cat")}
+                        style={[
+                          styles.speciesChoice,
+                          editSpecies === "cat" && styles.speciesChoiceCatOn,
+                        ]}
+                      >
+                        <CatIcon
+                          size={15}
+                          color={editSpecies === "cat" ? "#FFFFFF" : colors.teal}
+                        />
+                        <Text
+                          style={[
+                            styles.speciesChoiceText,
+                            editSpecies === "cat" && { color: "#FFFFFF" },
+                          ]}
+                        >
+                          Cat
+                        </Text>
+                      </Pressable>
+                      <Pressable
+                        onPress={() => setEditSpecies("dog")}
+                        style={[
+                          styles.speciesChoice,
+                          editSpecies === "dog" && styles.speciesChoiceDogOn,
+                        ]}
+                      >
+                        <DogIcon
+                          size={15}
+                          color={
+                            editSpecies === "dog" ? "#FFFFFF" : colors.accentDeep
+                          }
+                        />
+                        <Text
+                          style={[
+                            styles.speciesChoiceText,
+                            editSpecies === "dog" && { color: "#FFFFFF" },
+                          ]}
+                        >
+                          Dog
+                        </Text>
+                      </Pressable>
+                    </View>
+                  </View>
+                ) : (
+                  <View
                     style={[
-                      styles.detailSpeciesText,
+                      styles.detailSpeciesPill,
                       {
-                        color:
+                        backgroundColor:
                           detail.species === "cat"
-                            ? colors.teal
-                            : colors.accentDeep,
+                            ? colors.tealSoft
+                            : colors.accentSoft,
                       },
                     ]}
                   >
-                    {detail.species === "cat" ? "Cat" : "Dog"}
-                  </Text>
-                </View>
+                    {detail.species === "cat" ? (
+                      <CatIcon size={16} color={colors.teal} />
+                    ) : (
+                      <DogIcon size={16} color={colors.accentDeep} />
+                    )}
+                    <Text
+                      style={[
+                        styles.detailSpeciesText,
+                        {
+                          color:
+                            detail.species === "cat"
+                              ? colors.teal
+                              : colors.accentDeep,
+                        },
+                      ]}
+                    >
+                      {detail.species === "cat" ? "Cat" : "Dog"}
+                    </Text>
+                  </View>
+                )}
 
                 <Text style={styles.detailWhen}>
                   {formatWhenLong(detail.takenAt)}
@@ -292,55 +390,109 @@ export default function CollectionScreen() {
                   </Text>
                 </View>
 
-                {detail.note && (
-                  <Text style={styles.detailNote}>{detail.note}</Text>
-                )}
-
-                {!confirming ? (
-                  <Pressable
-                    style={({ pressed }) => [
-                      styles.deleteButton,
-                      pressed && { opacity: 0.7 },
-                    ]}
-                    onPress={handleDelete}
-                    accessibilityLabel="Delete this entry"
-                  >
-                    <TrashIcon size={18} color={DANGER} />
-                    <Text style={styles.deleteButtonText}>
-                      Delete this entry
-                    </Text>
-                  </Pressable>
-                ) : (
-                  <View style={styles.confirmBox}>
-                    <Text style={styles.confirmText}>
-                      Delete for good? The photo is removed from this phone
-                      too.
-                    </Text>
-                    <View style={styles.confirmRow}>
+                {editing ? (
+                  <View>
+                    <Text style={styles.editLabel}>Note (optional)</Text>
+                    <TextInput
+                      style={styles.noteInput}
+                      value={editNote}
+                      onChangeText={setEditNote}
+                      placeholder="Add a note about this pal…"
+                      placeholderTextColor={colors.muted}
+                      multiline
+                      maxLength={300}
+                    />
+                    <View style={styles.editActions}>
                       <Pressable
                         style={({ pressed }) => [
-                          styles.confirmKeep,
+                          styles.editCancel,
                           pressed && { opacity: 0.7 },
                         ]}
-                        onPress={() => setConfirming(false)}
+                        onPress={() => setEditing(false)}
                       >
-                        <Text style={styles.confirmKeepText}>Keep</Text>
+                        <Text style={styles.editCancelText}>Cancel</Text>
                       </Pressable>
                       <Pressable
                         style={({ pressed }) => [
-                          styles.confirmDelete,
-                          pressed && { opacity: 0.7 },
-                          deleting && { opacity: 0.5 },
+                          styles.editSave,
+                          pressed && { opacity: 0.85 },
+                          saving && { opacity: 0.5 },
                         ]}
-                        onPress={handleDelete}
-                        disabled={deleting}
+                        onPress={handleSaveEdit}
+                        disabled={saving}
                       >
-                        <Text style={styles.confirmDeleteText}>
-                          {deleting ? "Deleting…" : "Delete"}
+                        <Text style={styles.editSaveText}>
+                          {saving ? "Saving…" : "Save changes"}
                         </Text>
                       </Pressable>
                     </View>
                   </View>
+                ) : (
+                  <>
+                    {detail.note && (
+                      <Text style={styles.detailNote}>{detail.note}</Text>
+                    )}
+
+                    {!confirming && (
+                      <Pressable
+                        style={({ pressed }) => [
+                          styles.editButton,
+                          pressed && { opacity: 0.7 },
+                        ]}
+                        onPress={startEdit}
+                        accessibilityLabel="Edit this entry"
+                      >
+                        <Text style={styles.editButtonText}>Edit entry</Text>
+                      </Pressable>
+                    )}
+
+                    {!confirming ? (
+                      <Pressable
+                        style={({ pressed }) => [
+                          styles.deleteButton,
+                          pressed && { opacity: 0.7 },
+                        ]}
+                        onPress={handleDelete}
+                        accessibilityLabel="Delete this entry"
+                      >
+                        <TrashIcon size={18} color={DANGER} />
+                        <Text style={styles.deleteButtonText}>
+                          Delete this entry
+                        </Text>
+                      </Pressable>
+                    ) : (
+                      <View style={styles.confirmBox}>
+                        <Text style={styles.confirmText}>
+                          Delete for good? The photo is removed from this phone
+                          too.
+                        </Text>
+                        <View style={styles.confirmRow}>
+                          <Pressable
+                            style={({ pressed }) => [
+                              styles.confirmKeep,
+                              pressed && { opacity: 0.7 },
+                            ]}
+                            onPress={() => setConfirming(false)}
+                          >
+                            <Text style={styles.confirmKeepText}>Keep</Text>
+                          </Pressable>
+                          <Pressable
+                            style={({ pressed }) => [
+                              styles.confirmDelete,
+                              pressed && { opacity: 0.7 },
+                              deleting && { opacity: 0.5 },
+                            ]}
+                            onPress={handleDelete}
+                            disabled={deleting}
+                          >
+                            <Text style={styles.confirmDeleteText}>
+                              {deleting ? "Deleting…" : "Delete"}
+                            </Text>
+                          </Pressable>
+                        </View>
+                      </View>
+                    )}
+                  </>
                 )}
               </View>
             </View>
@@ -571,8 +723,102 @@ const styles = StyleSheet.create({
     lineHeight: 19,
     color: colors.muted,
   },
-  deleteButton: {
+  editButton: {
     marginTop: 18,
+    alignItems: "center",
+    borderRadius: 999,
+    backgroundColor: colors.accentSoft,
+    paddingVertical: 12,
+    paddingHorizontal: 22,
+  },
+  editButtonText: {
+    fontSize: 14,
+    fontWeight: "800",
+    color: colors.accentDeep,
+  },
+  editLabel: {
+    fontSize: 11,
+    fontWeight: "800",
+    color: colors.muted,
+    letterSpacing: 0.5,
+    textTransform: "uppercase",
+  },
+  speciesChoiceRow: {
+    flexDirection: "row",
+    gap: 10,
+    marginTop: 8,
+  },
+  speciesChoice: {
+    flex: 1,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 7,
+    borderRadius: 999,
+    borderWidth: 1.5,
+    borderColor: colors.line,
+    backgroundColor: colors.card,
+    paddingVertical: 11,
+  },
+  speciesChoiceCatOn: {
+    backgroundColor: colors.teal,
+    borderColor: colors.teal,
+  },
+  speciesChoiceDogOn: {
+    backgroundColor: colors.accent,
+    borderColor: colors.accent,
+  },
+  speciesChoiceText: {
+    fontSize: 14,
+    fontWeight: "800",
+    color: colors.muted,
+  },
+  noteInput: {
+    marginTop: 8,
+    borderRadius: 14,
+    borderWidth: 1.5,
+    borderColor: colors.line,
+    backgroundColor: colors.background,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+    minHeight: 76,
+    textAlignVertical: "top",
+    fontSize: 13,
+    fontWeight: "600",
+    color: colors.foreground,
+  },
+  editActions: {
+    flexDirection: "row",
+    justifyContent: "flex-end",
+    gap: 10,
+    marginTop: 14,
+  },
+  editSave: {
+    borderRadius: 999,
+    paddingVertical: 10,
+    paddingHorizontal: 20,
+    backgroundColor: colors.accent,
+  },
+  editSaveText: {
+    fontSize: 13,
+    fontWeight: "800",
+    color: "#FFFFFF",
+  },
+  editCancel: {
+    borderRadius: 999,
+    paddingVertical: 10,
+    paddingHorizontal: 20,
+    backgroundColor: colors.card,
+    borderWidth: 1.5,
+    borderColor: colors.line,
+  },
+  editCancelText: {
+    fontSize: 13,
+    fontWeight: "800",
+    color: colors.foreground,
+  },
+  deleteButton: {
+    marginTop: 10,
     flexDirection: "row",
     alignItems: "center",
     justifyContent: "center",
@@ -590,7 +836,7 @@ const styles = StyleSheet.create({
     color: DANGER,
   },
   confirmBox: {
-    marginTop: 18,
+    marginTop: 10,
     borderRadius: 18,
     borderWidth: 1.5,
     borderColor: DANGER_SOFT,

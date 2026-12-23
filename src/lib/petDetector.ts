@@ -19,7 +19,9 @@
  *    detection: Pet Spotter Live works in airplane mode from the very first
  *    launch. A cache copy in the app's document folder keeps loads fast, and
  *    a network fetch remains only as a belt-and-braces fallback if the
- *    bundled assets could not be read on some device.
+ *    bundled assets could not be read on some device — it is timeout-guarded
+ *    (8s) so being offline can never hang the load, and partial downloads
+ *    are erased so the cache can never end up with a corrupt shard.
  *
  * 3. WEIGHT SHARDS ARE READ AS NATIVE BYTES. The `expo-file-system` File API
  *    returns a Uint8Array straight from the native side — there is no
@@ -347,7 +349,22 @@ async function rnFetch(path: string): Promise<any> {
   }
 
   // 3. Last resort: the network (never needed while the assets ship).
-  await FileSystem.downloadAsync(`${MODEL_URL.replace("/model.json", "")}/${fileName}`, target);
+  //    Timeout-guarded: offline it fails fast instead of hanging, and a
+  //    timed-out PARTIAL download is erased so a corrupt shard can never
+  //    poison the cache and be served by the fast path on the next launch.
+  try {
+    await withTimeout(
+      FileSystem.downloadAsync(
+        `${MODEL_URL.replace("/model.json", "")}/${fileName}`,
+        target
+      ),
+      8000,
+      "network shard download"
+    );
+  } catch {
+    await FileSystem.deleteAsync(target, { idempotent: true }).catch(() => {});
+    throw new Error(`Could not read model shard ${cachedName} (offline?)`);
+  }
   const bytes = await readBytesIfThere(target);
   if (bytes) return bytesResponse(bytes);
 
@@ -367,6 +384,30 @@ async function readBytesIfThere(path: string): Promise<Uint8Array | null> {
   } catch {
     return null;
   }
+}
+
+/**
+ * Reject if a promise has not settled within `ms` — airplane-mode proofing
+ * (Step 7): "Wi-Fi on, no internet" makes downloads hang instead of failing,
+ * and the model load must never hang the promise chain indefinitely.
+ */
+function withTimeout<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(
+      () => reject(new Error(`${what} timed out after ${ms}ms (offline?)`)),
+      ms
+    );
+    p.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error) => {
+        clearTimeout(timer);
+        reject(error);
+      }
+    );
+  });
 }
 
 /** Wrap raw bytes in the tiny Response-like object tfjs expects. */
