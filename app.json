@@ -29,7 +29,12 @@
       ],
       "expo-sqlite",
       "expo-camera",
-      "expo-location",
+      [
+        "expo-location",
+        {
+          "locationWhenInUsePermission": "Pocket Pals uses your location to remember where you met each pet."
+        }
+      ],
       "expo-asset"
     ],
     "experiments": {

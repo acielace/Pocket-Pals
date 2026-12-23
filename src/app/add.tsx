@@ -6,9 +6,11 @@
  * PetSpotterLive component. This is the only camera surface in the app;
  * the Collection tab holds no camera at all. This file adds the capture
  * chrome: close button, shutter-sound toggle, shutter button and the
- * "who did you meet?" confirm sheet.
+ * "who did you meet?" confirm sheet, plus the Step-4 place capture: a
+ * foreground-only GPS watch that runs while this screen is focused, so
+ * every entry saves with where (and when) you met the pet.
  */
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Image,
   Pressable,
@@ -18,9 +20,10 @@ import {
 } from "react-native";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { manipulateAsync } from "expo-image-manipulator";
-import { router } from "expo-router";
+import { router, useFocusEffect } from "expo-router";
 import { CameraView, useCameraPermissions } from "expo-camera";
 import * as FileSystem from "expo-file-system/legacy";
+import * as Location from "expo-location";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import PetSpotterLive from "@/components/PetSpotterLive";
@@ -41,6 +44,7 @@ interface CapturedPhoto {
   entryId: string;
   width: number;
   height: number;
+  takenAt: string; // stamped the moment the shutter fired, not at save time
 }
 
 /** Delete a cache file left behind by a spotter check. */
@@ -55,12 +59,93 @@ export default function CameraScreen() {
 
   const cameraRef = useRef<CameraView | null>(null);
 
+  const cameraReady = Boolean(permission?.granted);
+
   const [captured, setCaptured] = useState<CapturedPhoto | null>(null);
   const [saving, setSaving] = useState(false);
   const [spotterCheck, setSpotterCheck] = useState<string | null>(null);
   const [soundOn, setSoundOn] = useState(true);
 
   const capturedRef = useRef<CapturedPhoto | null>(null);
+
+  // ---- Step 4: where did we meet? -----------------------------------------
+  // The latest GPS fix lives in a ref (read at save time, no re-render
+  // dependency) while locationLabel mirrors it for the confirm sheet.
+  // The watch starts only when the camera permission is already granted (so
+  // the two system dialogs never stack) and is removed on blur to spare
+  // battery — GPS capture is a foreground-only, while-capturing feature.
+  const locationRef = useRef<{
+    latitude: number;
+    longitude: number;
+    accuracyM: number | null;
+  } | null>(null);
+  const [locationStatus, setLocationStatus] = useState<
+    "locating" | "ready" | "off"
+  >("locating");
+  const [locationLabel, setLocationLabel] = useState<string | null>(null);
+
+  const applyFix = useCallback((fix: Location.LocationObject) => {
+    const { latitude, longitude, accuracy } = fix.coords;
+    locationRef.current = {
+      latitude,
+      longitude,
+      accuracyM: accuracy ?? null,
+    };
+    const metres = accuracy != null ? ` · ±${Math.round(accuracy)} m` : "";
+    setLocationLabel(`${latitude.toFixed(4)}, ${longitude.toFixed(4)}${metres}`);
+    setLocationStatus("ready");
+    if (__DEV__) {
+      console.log(
+        `[gps] fix ${latitude.toFixed(4)}, ${longitude.toFixed(4)}${metres}`
+      );
+    }
+  }, []);
+
+  useFocusEffect(
+    useCallback(() => {
+      if (!cameraReady) return undefined;
+      let cancelled = false;
+      let sub: Location.LocationSubscription | null = null;
+      (async () => {
+        try {
+          const perm = await Location.requestForegroundPermissionsAsync();
+          if (cancelled) return;
+          if (!perm.granted) {
+            setLocationStatus("off");
+            return;
+          }
+          // Permission can be granted while the system-level location
+          // service is switched off (airplane mode keeps GPS on, but the
+          // master toggle does not) — detect that too, don't hang forever.
+          const services = await Location.hasServicesEnabledAsync();
+          if (cancelled) return;
+          if (!services) {
+            setLocationStatus("off");
+            return;
+          }
+          sub = await Location.watchPositionAsync(
+            {
+              accuracy: Location.Accuracy.Balanced,
+              timeInterval: 4000,
+              distanceInterval: 5,
+            },
+            applyFix
+          );
+          if (cancelled) {
+            sub.remove();
+            sub = null;
+          }
+        } catch {
+          if (!cancelled) setLocationStatus("off");
+        }
+      })();
+      return () => {
+        cancelled = true;
+        sub?.remove();
+        sub = null;
+      };
+    }, [cameraReady, applyFix])
+  );
 
   // Remembered shutter sound preference (defaults to on).
   useEffect(() => {
@@ -132,6 +217,9 @@ export default function CameraScreen() {
     if (!camera || captured || saving) return;
     setSaving(true);
     try {
+      // The entry's time is the moment the shutter fired, not when the user
+      // later picks a species on the confirm sheet.
+      const takenAt = new Date().toISOString();
       const photo = await camera.takePictureAsync({
         quality: 0.9,
         base64: false,
@@ -141,7 +229,13 @@ export default function CameraScreen() {
       if (!photo?.uri) return;
       const entryId = newId();
       const uri = await savePhoto(photo.uri, entryId);
-      const shot = { uri, entryId, width: photo.width, height: photo.height };
+      const shot = {
+        uri,
+        entryId,
+        width: photo.width,
+        height: photo.height,
+        takenAt,
+      };
       capturedRef.current = shot;
       setCaptured(shot);
       runCaptureCheck(uri);
@@ -165,14 +259,15 @@ export default function CameraScreen() {
     setSaving(true);
     try {
       const now = new Date().toISOString();
+      const fix = locationRef.current;
       await createEntry({
         id: captured.entryId,
         species,
         photoUri: captured.uri,
-        takenAt: now,
-        latitude: null, // arrives with Step 4 (GPS)
-        longitude: null,
-        accuracyM: null,
+        takenAt: captured.takenAt, // shutter time, not save time
+        latitude: fix?.latitude ?? null, // null = no fix yet or location off
+        longitude: fix?.longitude ?? null,
+        accuracyM: fix?.accuracyM ?? null,
         note: null,
         createdAt: now,
         updatedAt: now,
@@ -187,8 +282,6 @@ export default function CameraScreen() {
       setSaving(false); // keep the photo so the user can retry
     }
   };
-
-  const cameraReady = Boolean(permission?.granted);
 
   return (
     <View style={styles.screen}>
@@ -255,10 +348,24 @@ export default function CameraScreen() {
             />
             <Text style={styles.confirmTitle}>Who did you meet?</Text>
             <Text style={styles.confirmBody}>
-              Tap the species — the photo, date and time are saved automatically.
+              Tap the species — the photo, time and place are saved
+              automatically.
             </Text>
             {spotterCheck && (
               <Text style={styles.spotterNote}>{spotterCheck}</Text>
+            )}
+            {locationStatus === "ready" && locationLabel && (
+              <Text style={styles.locationNote}>{locationLabel}</Text>
+            )}
+            {locationStatus === "locating" && (
+              <Text style={styles.locationNoteDim}>
+                Getting your location — it will attach when it lands
+              </Text>
+            )}
+            {locationStatus === "off" && (
+              <Text style={styles.locationNoteDim}>
+                Location unavailable — entry saves without it
+              </Text>
             )}
             <View style={styles.confirmRow}>
               <Pressable
@@ -373,6 +480,20 @@ const styles = StyleSheet.create({
     fontSize: 13,
     fontWeight: "800",
     color: colors.accentSoft,
+    textAlign: "center",
+  },
+  locationNote: {
+    marginTop: 12,
+    fontSize: 13,
+    fontWeight: "700",
+    color: "rgba(255,255,255,0.85)",
+    textAlign: "center",
+  },
+  locationNoteDim: {
+    marginTop: 12,
+    fontSize: 12,
+    fontWeight: "600",
+    color: "rgba(255,255,255,0.45)",
     textAlign: "center",
   },
   confirmRow: {
